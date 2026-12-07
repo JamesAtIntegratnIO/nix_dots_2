@@ -24,6 +24,71 @@ let
     "specmarshal-4"
   ];
 
+  # Where each instance registers: runwright to its personal-account
+  # repository, the rest to the IntegratnIO organization.
+  scopeOf = instance: if instance == "runwright" then "JamesAtIntegratnIO/runwright" else "IntegratnIO";
+
+  # Ephemeral instances, as on pitdroid (modules/nixos/github-runner.nix): one
+  # job, then the runner de-registers and exits, launchd's KeepAlive starts it
+  # again, and the wrapper below wipes the work dir, the docker config and the
+  # instance's own TMPDIR before registering afresh. The same GitHub App serves
+  # both hosts; its key must be readable by ${runnerUser} here (0600, owned by
+  # it), because the wrapper runs as that account. While runnerApp is null the
+  # instances run runsvc.sh with their one-time registration, as before.
+  runnerApp = null;
+  # runnerApp = {
+  #   id = 0; # the App's numeric App ID, not its client ID
+  #   privateKeyFile = "${runnerHome}/.github-app/private-key.pem";
+  # };
+
+  # ephemeralRunner registers one instance for one job and runs it. It mints a
+  # JWT from the App's key, trades it for an installation token on the scope's
+  # account, asks for a registration token, configures with --ephemeral and
+  # --replace (which takes the name over from the old registration), and execs
+  # run.sh. Any failure exits non-zero, and launchd tries again after its
+  # throttle interval.
+  ephemeralRunner = instance:
+    let
+      dir = "${runnerHome}/actions-runner/${instance}";
+      scope = scopeOf instance;
+      login = builtins.head (lib.splitString "/" scope);
+      # An org's installation and registration endpoints, or a repository's.
+      installationPath = if lib.hasInfix "/" scope then "repos/${scope}/installation" else "orgs/${scope}/installation";
+      registrationPath = if lib.hasInfix "/" scope then "repos/${scope}/actions/runners/registration-token" else "orgs/${scope}/actions/runners/registration-token";
+    in
+    pkgs.writeShellScript "ephemeral-runner-${instance}" ''
+      set -euo pipefail
+      export PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.findutils pkgs.curl pkgs.jq pkgs.openssl ]}:$PATH
+      cd ${dir}
+
+      # What the last job left: its checkout, its buildx state and logins, its
+      # temporary files, and the last registration's local config, which
+      # config.sh refuses to overwrite.
+      find _work -mindepth 1 -delete 2>/dev/null || true
+      rm -rf .docker _tmp .runner .credentials .credentials_rsaparams
+      mkdir -p _work .docker _tmp
+
+      b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+      now=$(date +%s)
+      header=$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)
+      payload=$(printf '{"iat":%d,"exp":%d,"iss":%d}' $((now - 60)) $((now + 540)) ${toString runnerApp.id} | b64url)
+      signature=$(printf '%s.%s' "$header" "$payload" | openssl dgst -sha256 -sign ${runnerApp.privateKeyFile} | b64url)
+      jwt="$header.$payload.$signature"
+
+      api() { curl -fsS -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" "$@"; }
+      installation=$(api -H "Authorization: Bearer $jwt" https://api.github.com/${installationPath} | jq -r .id)
+      access=$(api -X POST -H "Authorization: Bearer $jwt" "https://api.github.com/app/installations/$installation/access_tokens" | jq -r .token)
+      registration=$(api -X POST -H "Authorization: Bearer $access" https://api.github.com/${registrationPath} | jq -r .token)
+
+      ./config.sh --unattended --ephemeral --replace \
+        --url https://github.com/${scope} \
+        --token "$registration" \
+        --name holocron-${instance} \
+        --labels nix \
+        --work _work
+      exec ./run.sh
+    '';
+
   # colima publishes the docker socket into the owning user's home as 0600 and
   # recreates it on every start, so it cannot simply be chmod'd once. socat
   # relays it instead: root can open colima's socket, and the copy it publishes
@@ -59,7 +124,11 @@ let
         Label = "io.integratn.${runnerUser}.${instance}";
         UserName = runnerUser;
         WorkingDirectory = dir;
-        ProgramArguments = [ "${dir}/bin/runsvc.sh" ];
+        ProgramArguments =
+          if runnerApp == null then [ "${dir}/bin/runsvc.sh" ]
+          # The wrapper lives in the store, so wait for the Nix volume first, as
+          # nix-darwin's `command` does (see docker-runner-socket below).
+          else [ "/bin/sh" "-c" "/bin/wait4path /nix/store && exec ${ephemeralRunner instance}" ];
         KeepAlive = true;
         RunAtLoad = true;
         SessionCreate = true;
@@ -77,7 +146,10 @@ let
           # that completes every layer and then loses its builder while loading
           # the image. One config directory per instance keeps them apart.
           DOCKER_CONFIG = "${dir}/.docker";
-        };
+        }
+        # The instance's own temporary directory, emptied before every job,
+        # rather than the account's /var/folders one all instances share.
+        // lib.optionalAttrs (runnerApp != null) { TMPDIR = "${dir}/_tmp"; };
       };
     };
   # github_runner_up (the instance's daemon is running) and github_runner_busy
