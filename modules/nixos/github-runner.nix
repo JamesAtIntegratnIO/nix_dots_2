@@ -66,6 +66,36 @@ let
   # writes these.
   tokenDir = "/var/lib/github-runner-tokens";
 
+  # Ephemeral runners: an instance takes one job, de-registers, and its service
+  # stops and starts again. On every start the module wipes the state
+  # directory and the work dir, and systemd drops the service's PrivateTmp, so
+  # nothing one job wrote is there for the next (on 2026-12-07 weeks of jobs'
+  # leavings filled the root filesystem's inodes and failed every build).
+  #
+  # A one-time registration token cannot re-register an instance after every
+  # job, so ephemeral instances authenticate as a GitHub App instead: the
+  # module mints an installation token from the App's private key on each
+  # start and fetches a fresh registration token with it. While runnerApp is
+  # null the instances stay as they were, registered once from tokenDir.
+  #
+  # To turn it on: create a GitHub App with Organization permission
+  # "Self-hosted runners: read and write" (for runwright, which is a personal
+  # repository, Repository permission "Administration: read and write"),
+  # install it on IntegratnIO and on JamesAtIntegratnIO (runwright only), put
+  # its private key at privateKeyFile (root-owned, 0600; the original in
+  # 1Password), and set id below.
+  runnerApp = null;
+  # runnerApp = {
+  #   id = 0; # the App's numeric App ID, not its client ID
+  #   privateKeyFile = "/var/lib/github-runner-app/private-key.pem";
+  # };
+
+  # What a job downloads every time is worth keeping across jobs once the work
+  # dir (which is also HOME) is wiped after each one: Playwright's Chromium for
+  # the gates' stories and npm's tarball cache. Kept per instance, outside the
+  # work dir, and bounded by what those tools keep, not by job count.
+  cacheRoot = "/var/cache/github-runner";
+
   # Where each instance checks out and builds. The module's default is its
   # RuntimeDirectory under /run, a tmpfs capped at a quarter of RAM (5.9G here)
   # and shared by every instance; eight checkouts with their node_modules filled
@@ -134,11 +164,11 @@ let
 
   runner = instance: repo: {
     name = instance;
-    value = {
+    # recursiveUpdate, not //: both halves set serviceOverrides.
+    value = lib.recursiveUpdate {
       enable = true;
       url = "https://github.com/${repo}";
       name = "ghrunner-${instance}";
-      tokenFile = "${tokenDir}/${instance}";
       extraLabels = [ "nix" ] ++ lib.optional (builtins.elem instance gateInstances) "gate";
       replace = true;
       workDir = "${workRoot}/${instance}";
@@ -166,7 +196,11 @@ let
       extraEnvironment = {
         DOCKER_CONFIG = "/var/lib/github-runner/${instance}/.docker";
       }
-      // lib.optionalAttrs (gateCpus ? ${instance}) { SPECMARSHAL_GATE_CPUS = gateCpuCount; };
+      // lib.optionalAttrs (gateCpus ? ${instance}) { SPECMARSHAL_GATE_CPUS = gateCpuCount; }
+      // lib.optionalAttrs (runnerApp != null) {
+        PLAYWRIGHT_BROWSERS_PATH = "${cacheRoot}/${instance}/ms-playwright";
+        npm_config_cache = "${cacheRoot}/${instance}/npm";
+      };
       serviceOverrides.AllowedCPUs = gateCpus.${instance} or sharedCpus;
       # The module's system-call filter refuses capset, and the kernel kills
       # what calls it. Chromium's page processes call it to drop what they
@@ -200,7 +234,24 @@ let
       # sets them.
       serviceOverrides.RestrictNamespaces =
         if builtins.elem instance gateInstances then "user net" else true;
-    };
+    } (
+      if runnerApp == null then
+        { tokenFile = "${tokenDir}/${instance}"; }
+      else
+        {
+          ephemeral = true;
+          githubApp = {
+            inherit (runnerApp) id privateKeyFile;
+            # The account the App is installed on: the org for the specmarshal
+            # instances, the personal account for runwright.
+            login = builtins.head (lib.splitString "/" repo);
+          };
+          # The cache lives outside the work dir the module wipes, and outside
+          # the service's sandboxing, which makes everything read-only but
+          # the state, logs and work dirs.
+          serviceOverrides.ReadWritePaths = [ "${cacheRoot}/${instance}" ];
+        }
+    );
   };
 in
 {
@@ -265,6 +316,18 @@ in
     # system.slice. Running ones keep their cgroup until they restart, which a
     # rebuild that changes this file does (live-restore is off).
     daemon.settings.cgroup-parent = "${dockerSlice}.slice";
+    # BuildKit collects its own cache as it goes, between the daily prune and
+    # the prune on pressure: it keeps at most 40 GB, starts collecting when the
+    # disk has less than 20 GB free, and never collects below 10 GB, so a busy
+    # afternoon of image builds no longer waits for a timer to notice. Docker
+    # 29 (moby 29.9.1 here) reads these names; `dockerd --validate` does not
+    # check keys below the top level, so they were checked against the binary.
+    daemon.settings.builder.gc = {
+      enabled = true;
+      defaultReservedSpace = "10GB";
+      defaultMaxUsedSpace = "40GB";
+      defaultMinFreeSpace = "20GB";
+    };
     autoPrune = {
       enable = true;
       dates = "daily";
@@ -371,6 +434,12 @@ in
   ]
   ++ map (instance: "d ${workRoot}/${instance} 0750 ${runnerUser} ${runnerUser} -") (
     builtins.attrNames instances
+  )
+  ++ lib.optionals (runnerApp != null) (
+    [ "d ${builtins.dirOf runnerApp.privateKeyFile} 0700 root root -" ]
+    ++ map (instance: "d ${cacheRoot}/${instance} 0750 ${runnerUser} ${runnerUser} -") (
+      builtins.attrNames instances
+    )
   );
 
   services.github-runners = lib.mapAttrs' runner instances;
