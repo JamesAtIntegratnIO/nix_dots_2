@@ -83,7 +83,11 @@ let
   # the runners empties it.
   #
   # No job lasts longer than 90 minutes, so anything at the top of a runner's
-  # /tmp that has sat for six hours belongs to a job that is over.
+  # /tmp that has sat for two hours belongs to a job that is over. It was six
+  # hours until 2026-12-07: a core gate leaves ~110k inodes (~1G) in its
+  # nix-shell.XXXXXX, and six hours of gates on the two gate runners filled the
+  # root filesystem's inodes (95%) before the sweep reached them, failing builds
+  # with "No space left on device" while df -h still showed 20G free.
   tmpSweep = pkgs.writeShellScript "runner-tmp-sweep" ''
     set -u
     export PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.findutils ]}
@@ -91,8 +95,8 @@ let
     df -h /tmp | tail -1
     for private in /tmp/systemd-private-*-github-runner-*/tmp; do
       [ -d "$private" ] || continue
-      count=$(find "$private" -mindepth 1 -maxdepth 1 -mmin +360 -print | wc -l)
-      find "$private" -mindepth 1 -maxdepth 1 -mmin +360 -exec rm -rf -- {} +
+      count=$(find "$private" -mindepth 1 -maxdepth 1 -mmin +120 -print | wc -l)
+      find "$private" -mindepth 1 -maxdepth 1 -mmin +120 -exec rm -rf -- {} +
       echo "$count removed from $private"
     done
     df -h /tmp | tail -1
@@ -345,7 +349,9 @@ in
   systemd.timers.runner-tmp-sweep = {
     wantedBy = [ "timers.target" ];
     timerConfig = {
-      OnCalendar = "hourly";
+      # Every quarter hour: a sweep of two hours' leavings takes minutes, and a
+      # oneshot is not started again while one is still running.
+      OnCalendar = "*:0/15";
       Persistent = true;
     };
   };
