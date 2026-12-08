@@ -63,6 +63,28 @@ let
 
     usage
   '';
+
+  # colima mounts the host home into the VM over virtiofs, and Apple's
+  # virtiofs server holds a host file descriptor open for every host inode the
+  # guest kernel still has cached. A 32 GiB guest never feels enough memory
+  # pressure to evict those dentries, so every file a run touches under
+  # ~/.specmarshal/runs (whole node_modules trees per workspace) stays open on
+  # the host. On 2026-12-08 the VM process reached the system-wide
+  # kern.maxfiles (491520) three hours after colima started; WindowServer then
+  # died with SIGBUS "FS pagein error: 23 Too many open files in system".
+  # Dropping the guest's dentry and inode caches (not the page cache) makes it
+  # send FUSE FORGETs, and the host count fell from 211k to 8k in seconds.
+  # Normal use sits well under 20k, so this only acts when the VM has piled up.
+  releaseThreshold = "100000";
+  colimaFileRelease = pkgs.writeShellScript "colima-file-release" ''
+    set -u
+    export PATH=${lib.makeBinPath [ pkgs.colima pkgs.coreutils ]}:/usr/bin:/bin:/usr/sbin:/sbin
+    used=$(sysctl -n kern.num_files)
+    [ "$used" -ge ${releaseThreshold} ] || exit 0
+    echo "$(date -u +%FT%TZ) kern.num_files=$used of $(sysctl -n kern.maxfiles); dropping colima guest dentry/inode caches"
+    colima ssh -- sudo sh -c 'echo 2 > /proc/sys/vm/drop_caches' </dev/null
+    echo "$(date -u +%FT%TZ) kern.num_files=$(sysctl -n kern.num_files)"
+  '';
 in
 {
   # Keep the colima log directory writable for the launchd user agent.
@@ -123,6 +145,31 @@ in
       LowPriorityIO = true;
       StandardOutPath = "${logDir}/docker-prune.log";
       StandardErrorPath = "${logDir}/docker-prune.log";
+    };
+  };
+
+  # Every two minutes: growth peaked near 3k files a minute on 2026-12-08, so
+  # the table cannot get from the threshold to the limit between checks.
+  launchd.user.agents.colima-file-release = {
+    command = "${colimaFileRelease}";
+    serviceConfig = {
+      Label = "io.integratn.colima-file-release";
+      StartInterval = 120;
+      ProcessType = "Background";
+      StandardOutPath = "${logDir}/colima-file-release.log";
+      StandardErrorPath = "${logDir}/colima-file-release.log";
+    };
+  };
+
+  # Backstop only: kern.maxfiles is shared by every process, so a leak
+  # anywhere takes down WindowServer and the rest of the GUI with it. The
+  # macOS default here is 491520; a fileglob is a few hundred bytes of kernel
+  # memory, so doubling it costs little and buys time to notice.
+  launchd.daemons.maxfiles = {
+    serviceConfig = {
+      Label = "io.integratn.maxfiles";
+      ProgramArguments = [ "/usr/sbin/sysctl" "-w" "kern.maxfiles=1048576" ];
+      RunAtLoad = true;
     };
   };
 }
