@@ -9,14 +9,21 @@ _: prev:
     + (old.postPatch or "");
   });
 
-  # docker-sbx 0.55 ships as a signed Sbx.app. Its install check runs the
-  # bundled `sbx --version`, and once macOS has run a signed bundle it tags
-  # it with com.apple.macl and App Management protects it. The Nix daemon
-  # then cannot reset the bundle's metadata when it registers the output,
-  # and the build fails with "clearing flags of path …/Sbx.app: Operation
-  # not permitted", even when determinate-nixd holds App Management.
-  # Skipping the check leaves the bundle untouched until it is in the store.
-  docker-sbx = prev.docker-sbx.overrideAttrs { doInstallCheck = false; };
+  # docker-sbx 0.55 ships as a signed Sbx.app, and its version check runs the
+  # bundled `sbx version`. Once macOS has run a signed bundle it tags it with
+  # com.apple.macl and App Management protects it, so the Nix daemon cannot
+  # reset the bundle's metadata when it registers $out and the build fails
+  # with "clearing flags of path …/Sbx.app: Operation not permitted" (an App
+  # Management grant for determinate-nixd does not help). Run the check
+  # against a copy in the build dir instead, so the bundle in $out is never
+  # executed before it is in the store.
+  docker-sbx = prev.docker-sbx.overrideAttrs (old: {
+    preVersionCheck = (old.preVersionCheck or "") + ''
+      mkdir -p "$TMPDIR/check"
+      cp -R "$out/Applications/Sbx.app" "$TMPDIR/check/"
+      versionCheckProgram="$TMPDIR/check/Sbx.app/Contents/MacOS/sbx"
+    '';
+  });
 
   lmstudio = prev.lmstudio.overrideAttrs (
     _:
