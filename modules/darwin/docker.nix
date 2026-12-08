@@ -85,6 +85,44 @@ let
     colima ssh -- sudo sh -c 'echo 2 > /proc/sys/vm/drop_caches' </dev/null
     echo "$(date -u +%FT%TZ) kern.num_files=$(sysctl -n kern.num_files)"
   '';
+
+  # colima's docker disk (/var/lib/docker in the VM, the --disk above) fills
+  # with sandbox images and build cache: on 2026-12-08 it reached 98%, and
+  # specmarshal sandboxes, which refuse to start with less than 4 GiB free at
+  # /home/agent, failed two runs. This gives it back in steps when it runs
+  # low, as pitdroid's prune on pressure does: the build cache first, then
+  # stopped containers and images over six hours old, then over an hour old,
+  # checking after each. It never takes a volume or an image a container is
+  # using, and never one under an hour old, so a job's fresh images survive.
+  # fstrim afterwards hands the freed blocks back to the Mac-side disk file.
+  diskFloorKiB = toString (20 * 1024 * 1024);
+  colimaDiskPrune = pkgs.writeShellScript "colima-disk-prune" ''
+    set -u
+    export PATH=${lib.makeBinPath [ pkgs.colima pkgs.docker-client pkgs.coreutils ]}:/usr/bin:/bin:/usr/sbin:/sbin
+    export DOCKER_HOST=unix:///Users/${username}/.colima/default/docker.sock
+    avail() { colima ssh -- df --output=avail -k /var/lib/docker </dev/null | tail -1 | tr -d " "; }
+    say() { echo "$(date -u +%FT%TZ) $*"; }
+    done_if_enough() {
+      if [ "$(avail)" -ge ${diskFloorKiB} ]; then
+        say "$(($(avail) / 1024)) MiB free after $1"
+        colima ssh -- sudo fstrim /mnt/lima-colima </dev/null || true
+        exit 0
+      fi
+    }
+    free=$(avail)
+    case "$free" in ""|*[!0-9]*) exit 0 ;; esac
+    [ "$free" -ge ${diskFloorKiB} ] && exit 0
+    say "colima's /var/lib/docker has $((free / 1024)) MiB free, under the floor; pruning"
+    docker builder prune -af
+    done_if_enough "the build cache"
+    docker container prune -f
+    docker image prune -af --filter until=6h
+    done_if_enough "images older than six hours"
+    docker image prune -af --filter until=1h
+    done_if_enough "images older than an hour"
+    say "still only $(($(avail) / 1024)) MiB free; images under an hour old are kept"
+    colima ssh -- sudo fstrim /mnt/lima-colima </dev/null || true
+  '';
 in
 {
   # Keep the colima log directory writable for the launchd user agent.
@@ -158,6 +196,19 @@ in
       ProcessType = "Background";
       StandardOutPath = "${logDir}/colima-file-release.log";
       StandardErrorPath = "${logDir}/colima-file-release.log";
+    };
+  };
+
+  # Every ten minutes: a wave of image builds writes more than ten GB between
+  # two fifteen-minute ticks on pitdroid, and this disk is the same kind.
+  launchd.user.agents.colima-disk-prune = {
+    command = "${colimaDiskPrune}";
+    serviceConfig = {
+      Label = "io.integratn.colima-disk-prune";
+      StartInterval = 600;
+      ProcessType = "Background";
+      StandardOutPath = "${logDir}/colima-disk-prune.log";
+      StandardErrorPath = "${logDir}/colima-disk-prune.log";
     };
   };
 
