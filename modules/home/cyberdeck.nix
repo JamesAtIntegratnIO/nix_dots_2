@@ -14,7 +14,7 @@ let
     palette = p;
   };
 
-  inherit (pkgs.stdenv) isDarwin;
+  inherit (pkgs.stdenv.hostPlatform) isDarwin;
   vscodeUser = if isDarwin then "Library/Application Support/Code/User" else ".config/Code/User";
 
   # Selects the theme in VS Code's settings.json once, then never again, so a
