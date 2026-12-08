@@ -65,9 +65,12 @@ let
 
       # What the last job left: its checkout, its buildx state and logins, its
       # temporary files, and the last registration's local config, which
-      # config.sh refuses to overwrite.
+      # config.sh refuses to overwrite. Runner 2.33x also keeps
+      # .runner_migrated and .credentials_migrated copies, and config.sh
+      # counts either one as "already configured".
       find _work -mindepth 1 -delete 2>/dev/null || true
-      rm -rf .docker _tmp .runner .credentials .credentials_rsaparams
+      rm -rf .docker _tmp .runner .credentials .credentials_rsaparams \
+        .runner_migrated .credentials_migrated
       mkdir -p _work .docker _tmp
 
       b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
