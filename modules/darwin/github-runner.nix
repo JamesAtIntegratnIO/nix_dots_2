@@ -213,9 +213,19 @@ in
     # thinks has no program. The runners then had no docker socket until someone
     # booted the job out and back in. The runner daemons below need no such
     # guard: their program lives in the runner's home, not the store.
+    #
+    # -t 3600: by default socat closes a connection 0.5 s after either side
+    # half-closes it. A non-interactive `docker run` half-closes its attach
+    # stream at once (it has no stdin to send), so socat cut every such
+    # connection at 0.5 s and anything the container printed later was lost,
+    # while the exit code, fetched separately, still said 0. `docker run IMG
+    # claude --version` came back empty on 2026-12-08. The daemon closes its
+    # side when the container exits, so the long timeout holds nothing open.
     docker-runner-socket = {
       command = lib.escapeShellArgs [
         "${pkgs.socat}/bin/socat"
+        "-t"
+        "3600"
         "UNIX-LISTEN:${runnerSocket},fork,unlink-early,user=${runnerUser},group=staff,mode=0600"
         "UNIX-CONNECT:${colimaSocket}"
       ];

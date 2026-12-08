@@ -356,29 +356,43 @@ in
 
   # And a prune on pressure, because a calendar cannot see a busy day coming:
   # every fifteen minutes, when the root filesystem has less than the floor
-  # free, everything Docker is not using right now goes, whatever its age, and
-  # the build cache with it. The floor is 20 GiB: a sandbox refuses to start an
-  # iteration with less than 4 GiB free at /home/agent, and a wave of five
-  # image builds writes more than ten between two ticks. Something a job is
-  # about to use can go with the rest — a base image pulled a moment ago, not
-  # yet in a container — and that job fails once and is re-run; the gate that
-  # fails for want of disk fails every job behind it until somebody notices.
+  # free, Docker gives disk back in steps, checking again after each. The floor
+  # is 20 GiB: a sandbox refuses to start an iteration with less than 4 GiB
+  # free at /home/agent, and a wave of five image builds writes more than ten
+  # between two ticks.
+  #
+  # It never deletes a fresh image. It used to run `system prune --all`, which
+  # takes every image no container is running, and on 2026-12-08 that deleted
+  # the run-<id> images a Pro Version run had built a minute before and was
+  # about to test, failing two legs. A job builds its own images, and a job
+  # lasts well under an hour, so the last step stops at images an hour old.
   systemd.services.docker-prune-on-pressure = {
-    description = "Prune everything Docker is not using when the disk runs low";
+    description = "Give Docker's disk back in steps when the disk runs low";
     after = [ "docker.service" ];
     requires = [ "docker.service" ];
     path = [ pkgs.docker pkgs.coreutils ];
     serviceConfig.Type = "oneshot";
     script = ''
       floor=$((20 * 1024 * 1024))
-      free=$(df --output=avail -k / | tail -1)
-      if [ "$free" -ge "$floor" ]; then
+      avail() { df --output=avail -k / | tail -1; }
+      enough() {
+        if [ "$(avail)" -ge "$floor" ]; then
+          echo "root has $(($(avail) / 1024)) MiB free after $1"
+          exit 0
+        fi
+      }
+      if [ "$(avail)" -ge "$floor" ]; then
         exit 0
       fi
-      echo "root has $((free / 1024)) MiB free, under the $((floor / 1024)) MiB floor; pruning"
-      docker system prune -f --all
+      echo "root has $(($(avail) / 1024)) MiB free, under the $((floor / 1024)) MiB floor; pruning"
       docker builder prune -af
-      echo "root has $(($(df --output=avail -k / | tail -1) / 1024)) MiB free after the prune"
+      enough "the build cache"
+      docker container prune -f
+      docker image prune -af --filter until=6h
+      enough "images older than six hours"
+      docker image prune -af --filter until=1h
+      enough "images older than an hour"
+      echo "root still has only $(($(avail) / 1024)) MiB free; images under an hour old are kept"
     '';
   };
   systemd.timers.docker-prune-on-pressure = {
