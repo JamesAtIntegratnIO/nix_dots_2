@@ -251,7 +251,19 @@ let
           # The cache lives outside the work dir the module wipes, and outside
           # the service's sandboxing, which makes everything read-only but
           # the state, logs and work dirs.
-          serviceOverrides.ReadWritePaths = [ "${cacheRoot}/${instance}" ];
+          serviceOverrides = {
+            ReadWritePaths = [ "${cacheRoot}/${instance}" ];
+            # The module restarts only on success, so one failed start left a
+            # runner dead for hours (2026-12-08: two start-pre timeouts and
+            # one "registration has been deleted" exit in 185 starts). Start-pre
+            # mints an App token, registers, and empties the last job's work
+            # dir, which can take more than the default 90 s on a busy disk.
+            # Retry every exit, 30 s apart: at most 120 App token mints an
+            # hour per runner, and the 10 s start limit is never reached.
+            Restart = lib.mkForce "always";
+            RestartSec = "30s";
+            TimeoutStartSec = "10min";
+          };
         }
     );
   };
