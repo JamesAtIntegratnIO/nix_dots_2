@@ -84,11 +84,13 @@ let
   # install it on IntegratnIO and on JamesAtIntegratnIO (runwright only), put
   # its private key at privateKeyFile (root-owned, 0600; the original in
   # 1Password), and set id below.
-  runnerApp = null;
-  # runnerApp = {
-  #   id = 0; # the App's numeric App ID, not its client ID
-  #   privateKeyFile = "/var/lib/github-runner-app/private-key.pem";
-  # };
+  # integratn-runners, a public App owned by JamesAtIntegratnIO and installed
+  # on IntegratnIO and on JamesAtIntegratnIO (2026-12-08). Set this to null to
+  # go back to one-time registrations from a token.
+  runnerApp = {
+    id = 6110468; # the App's numeric App ID, not its client ID
+    privateKeyFile = "/var/lib/github-runner-app/private-key.pem";
+  };
 
   # What a job downloads every time is worth keeping across jobs once the work
   # dir (which is also HOME) is wiped after each one: Playwright's Chromium for

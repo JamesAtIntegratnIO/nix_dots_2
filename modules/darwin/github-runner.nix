@@ -35,11 +35,13 @@ let
   # both hosts; its key must be readable by ${runnerUser} here (0600, owned by
   # it), because the wrapper runs as that account. While runnerApp is null the
   # instances run runsvc.sh with their one-time registration, as before.
-  runnerApp = null;
-  # runnerApp = {
-  #   id = 0; # the App's numeric App ID, not its client ID
-  #   privateKeyFile = "${runnerHome}/.github-app/private-key.pem";
-  # };
+  # integratn-runners, a public App owned by JamesAtIntegratnIO and installed
+  # on IntegratnIO and on JamesAtIntegratnIO (2026-12-08). Set this to null to
+  # go back to one-time registrations from a token.
+  runnerApp = {
+    id = 6110468; # the App's numeric App ID, not its client ID
+    privateKeyFile = "${runnerHome}/.github-app/private-key.pem";
+  };
 
   # ephemeralRunner registers one instance for one job and runs it. It mints a
   # JWT from the App's key, trades it for an installation token on the scope's
