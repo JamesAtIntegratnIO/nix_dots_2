@@ -5,7 +5,12 @@ let
   # VM sizing for the Linux guest that hosts the docker daemon.
   cpus = "12";
   memory = "32";
-  disk = "100";
+  # GiB. Raised from 100 on 2026-12-09 when specmarshal's width went from 3 to
+  # 5: each live sandbox holds 2.5-3.5 GB (most of it gate leftovers in /tmp),
+  # and with five at once the 99 GB disk sat at 75-82%. colima can only grow
+  # this; it takes effect when the agent restarts colima, which ends every
+  # running container.
+  disk = "200";
 
   # Nothing else prunes colima's daemon, and everything on this machine shares
   # it: the specmarshal self-hosted runners (through the ghrunner socket bridge
