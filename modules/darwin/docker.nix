@@ -80,15 +80,34 @@ let
   # Dropping the guest's dentry and inode caches (not the page cache) makes it
   # send FUSE FORGETs, and the host count fell from 211k to 8k in seconds.
   # Normal use sits well under 20k, so this only acts when the VM has piled up.
-  releaseThreshold = "100000";
+  #
+  # Every one of those fds also pins a vnode, and the vnode table is the
+  # smaller limit: kern.maxvnodes is 263168 on this 64 GB Studio. On
+  # 2026-12-09 at 14:33 five specmarshal runs held ~177k files that a drop
+  # could not release (they were in use), a burst of installs took the rest
+  # within 90 s, the kernel logged "vnode: table is full", and loginwindow,
+  # syspolicyd and softwareupdated died with the same ENFILE pagein SIGBUS
+  # while kern.num_files was nowhere near kern.maxfiles. So this watches the
+  # vnodes in use as well and acts earlier; the real headroom comes from the
+  # raised kern.maxvnodes below.
+  releaseFiles = "60000";
+  releaseVnodesPercent = "50";
   colimaFileRelease = pkgs.writeShellScript "colima-file-release" ''
     set -u
     export PATH=${lib.makeBinPath [ pkgs.colima pkgs.coreutils ]}:/usr/bin:/bin:/usr/sbin:/sbin
-    used=$(sysctl -n kern.num_files)
-    [ "$used" -ge ${releaseThreshold} ] || exit 0
-    echo "$(date -u +%FT%TZ) kern.num_files=$used of $(sysctl -n kern.maxfiles); dropping colima guest dentry/inode caches"
+    state() {
+      files=$(sysctl -n kern.num_files)
+      maxv=$(sysctl -n kern.maxvnodes)
+      busy=$(( $(sysctl -n kern.num_vnodes) - $(sysctl -n kern.free_vnodes) ))
+      line="kern.num_files=$files of $(sysctl -n kern.maxfiles), vnodes in use=$busy of $maxv"
+    }
+    state
+    [ "$files" -ge ${releaseFiles} ] || [ $((busy * 100)) -ge $((maxv * ${releaseVnodesPercent})) ] || exit 0
+    echo "$(date -u +%FT%TZ) $line; dropping colima guest dentry/inode caches"
     colima ssh -- sudo sh -c 'echo 2 > /proc/sys/vm/drop_caches' </dev/null
-    echo "$(date -u +%FT%TZ) kern.num_files=$(sysctl -n kern.num_files)"
+    sleep 2
+    state
+    echo "$(date -u +%FT%TZ) $line"
   '';
 
   # colima's docker disk (/var/lib/docker in the VM, the --disk above) fills
@@ -191,13 +210,13 @@ in
     };
   };
 
-  # Every two minutes: growth peaked near 3k files a minute on 2026-12-08, so
-  # the table cannot get from the threshold to the limit between checks.
+  # Every minute: growth peaked near 3k files a minute on 2026-12-08, but on
+  # 2026-12-09 it was over 60k a minute while five runs installed at once.
   launchd.user.agents.colima-file-release = {
     command = "${colimaFileRelease}";
     serviceConfig = {
       Label = "io.integratn.colima-file-release";
-      StartInterval = 120;
+      StartInterval = 60;
       ProcessType = "Background";
       StandardOutPath = "${logDir}/colima-file-release.log";
       StandardErrorPath = "${logDir}/colima-file-release.log";
@@ -217,14 +236,16 @@ in
     };
   };
 
-  # Backstop only: kern.maxfiles is shared by every process, so a leak
-  # anywhere takes down WindowServer and the rest of the GUI with it. The
-  # macOS default here is 491520; a fileglob is a few hundred bytes of kernel
-  # memory, so doubling it costs little and buys time to notice.
+  # Backstop: kern.maxfiles and kern.maxvnodes are shared by every process,
+  # so a leak anywhere takes down WindowServer and the rest of the GUI with
+  # it. The macOS defaults here are 491520 files and 263168 vnodes. A fileglob
+  # is a few hundred bytes of kernel memory and a vnode with its APFS node
+  # about a kilobyte, so 1M of each is about 1 GB if it ever fills, on 64 GB.
+  # The vnode limit is the one that bit on 2026-12-09 (see releaseFiles).
   launchd.daemons.maxfiles = {
     serviceConfig = {
       Label = "io.integratn.maxfiles";
-      ProgramArguments = [ "/usr/sbin/sysctl" "-w" "kern.maxfiles=1048576" ];
+      ProgramArguments = [ "/usr/sbin/sysctl" "-w" "kern.maxfiles=1048576" "kern.maxvnodes=1048576" ];
       RunAtLoad = true;
     };
   };
