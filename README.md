@@ -109,18 +109,17 @@ locally as a lightweight VM — see `modules/darwin/linux-builder.nix`. Because
 this host uses Determinate Nix (`nix.enable = false`), the standard
 `nix.linux-builder` module can't be used; instead the module runs the build VM
 via launchd and registers it in `/etc/nix/machines` (Determinate's nix.conf is
-left untouched). After a `darwin-rebuild switch`, the VM starts on demand and:
+left untouched). The VM does not run all the time: it holds up to 12 GB, so it
+starts only for a Pi build. `scripts/linux-builder.sh run <cmd>` starts it,
+runs the command and stops it again (`up`, `down` and `status` do one step):
 
 ```console
-nix build .#datapad-sdimage
+scripts/linux-builder.sh run nix build .#datapad-sdimage
 ```
 
 Flash the result under `result/sd-image/` to the microSD card, boot the device,
-run `passwd` for the `jdreier` user, then deploy updates over SSH:
-
-```console
-nixos-rebuild switch --flake .#datapad --target-host jdreier@datapad --use-remote-sudo
-```
+run `passwd` for the `jdreier` user, then deploy updates over SSH with
+`scripts/deploy-datapad.sh`, which starts and stops the builder itself.
 
 ## probedroid
 
@@ -137,7 +136,7 @@ Do these at home, before the Pi goes to her house:
 1. Set the Pi 5's EEPROM to try NVMe first (`BOOT_ORDER=0xf416`; add
    `PCIE_PROBE=1` for a non-HAT+ adapter), for example from Raspberry Pi OS on a
    spare SD card with `sudo rpi-eeprom-config --edit`.
-2. `nix build .#packages.aarch64-linux.probedroid-image`, then write
+2. `scripts/linux-builder.sh run nix build .#packages.aarch64-linux.probedroid-image`, then write
    `result/sd-image/*.img.zst` to the NVMe drive in a USB enclosure (same `zstd
    -dc … | sudo dd` as the PocketTerm image). The root partition grows to fill
    the drive on first boot.

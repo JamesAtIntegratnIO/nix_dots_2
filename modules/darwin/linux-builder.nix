@@ -20,12 +20,15 @@ let
   # Sized for heavy builds (e.g. compiling the Pi 5 kernel from source) while
   # leaving the 64GB / 16-core Studio comfortable headroom for macOS and its
   # background services. 8GB was too little and the guest OOM-crashed mid-kernel.
+  # Cut from 24GB to 12GB on 2026-12-09: colima (32GB) plus this VM committed
+  # 56 of the 64GB while specmarshal ran five sandboxes at once. If a kernel
+  # build OOMs again, lower `cores` (fewer parallel jobs) before raising this.
   linuxBuilder = pkgs.darwin.linux-builder.override {
     modules = [
       {
         virtualisation.cores = 10;
         virtualisation.darwin-builder = {
-          memorySize = 24576; # MiB
+          memorySize = 12288; # MiB
           diskSize = 65536; # MiB
         };
       }
@@ -47,10 +50,15 @@ in
   # The build VM. Its create-builder script generates an SSH keypair on first
   # start and sudo-installs it to /etc/nix/builder_ed25519 (group nixbld); the
   # launchd daemon runs as root, so that sudo is non-interactive.
+  #
+  # It does not start at boot or restart itself: it runs only while a Pi is
+  # built. scripts/linux-builder.sh starts it (`launchctl kickstart`) and stops
+  # it again, and the datapad and probedroid deploy scripts call it. It stays in
+  # /etc/nix/machines, so builds started while it is up still go to it.
   launchd.daemons.linux-builder = {
     serviceConfig = {
-      KeepAlive = true;
-      RunAtLoad = true;
+      KeepAlive = false;
+      RunAtLoad = false;
       WorkingDirectory = workingDirectory;
     };
     environment.NIX_SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
