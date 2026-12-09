@@ -50,10 +50,15 @@ in
   # The build VM. Its create-builder script generates an SSH keypair on first
   # start and sudo-installs it to /etc/nix/builder_ed25519 (group nixbld); the
   # launchd daemon runs as root, so that sudo is non-interactive.
+  #
+  # It does not start at boot or restart itself: it runs only while a Pi is
+  # built. scripts/linux-builder.sh starts it (`launchctl kickstart`) and stops
+  # it again, and the datapad and probedroid deploy scripts call it. It stays in
+  # /etc/nix/machines, so builds started while it is up still go to it.
   launchd.daemons.linux-builder = {
     serviceConfig = {
-      KeepAlive = true;
-      RunAtLoad = true;
+      KeepAlive = false;
+      RunAtLoad = false;
       WorkingDirectory = workingDirectory;
     };
     environment.NIX_SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";

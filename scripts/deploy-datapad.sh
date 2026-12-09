@@ -35,6 +35,13 @@ done
 
 say() { printf '\033[36m==>\033[0m %s\n' "$*"; }
 
+# The build VM runs only while a Pi is being built: start it here and stop it
+# when this script exits, failed or not (left alone if it was already up).
+# shellcheck source=scripts/linux-builder.sh
+source "${script_dir}/linux-builder.sh"
+builder_down_on_exit
+builder_up
+
 say "Building on the linux-builder"
 out=$(nix build "${repo}#nixosConfigurations.datapad.config.system.build.toplevel" \
   --no-link --print-out-paths)
