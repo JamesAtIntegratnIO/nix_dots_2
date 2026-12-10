@@ -40,16 +40,10 @@ let
     google-cloud-sdk
   ];
 
-  # ~/.docker/config.json sets credsStore "osxkeychain". OrbStack used to
-  # supply that helper; nixpkgs' docker client does not ship it.
-  containers = with pkgs; [
-    docker-credential-helpers
-  ];
-
   # Kubernetes tooling
   kubernetes = with pkgs; [
     kubectl
     argocd
   ];
 in
-  search ++ coreutils ++ ai ++ lsp ++ scaffolding ++ runtimes ++ cloud ++ containers ++ kubernetes
+  search ++ coreutils ++ ai ++ lsp ++ scaffolding ++ runtimes ++ cloud ++ kubernetes
