@@ -376,13 +376,22 @@ in
   # It never deletes a fresh image. It used to run `system prune --all`, which
   # takes every image no container is running, and on 2026-12-08 that deleted
   # the run-<id> images a Pro Version run had built a minute before and was
-  # about to test, failing two legs. A job builds its own images, and a job
-  # lasts well under an hour, so the last step stops at images an hour old.
+  # about to test, failing two legs.
+  #
+  # It prunes only between jobs, and only dangling images. On 2026-12-09 it
+  # fired in the middle of two sandbox image builds (23:21Z and 02:06Z) and
+  # broke both: the build cache it took held the builds' leases and
+  # snapshots ("lease does not exist", "parent snapshot ... does not exist"),
+  # and `image prune -a --filter until=6h` deleted a tag the job had just
+  # built, because `until` reads an image's Created time and an image built
+  # from cache keeps the old one. So it skips any tick on which a runner job
+  # or an image build is in flight (the next quiet tick prunes), and it takes
+  # dangling images only; the daily prune takes the rest.
   systemd.services.docker-prune-on-pressure = {
     description = "Give Docker's disk back in steps when the disk runs low";
     after = [ "docker.service" ];
     requires = [ "docker.service" ];
-    path = [ pkgs.docker pkgs.coreutils ];
+    path = [ pkgs.docker pkgs.coreutils pkgs.gnugrep ];
     serviceConfig.Type = "oneshot";
     script = ''
       floor=$((20 * 1024 * 1024))
@@ -393,18 +402,29 @@ in
           exit 0
         fi
       }
+      # A job in flight: a runner's worker, or an image build. Read from /proc,
+      # so it needs nothing but coreutils and grep. buildkitd itself runs all
+      # the time in the buildx builders' containers, so it is not a sign.
+      busy() {
+        for cmdline in /proc/[0-9]*/cmdline; do
+          tr '\0' ' ' 2>/dev/null < "$cmdline"
+          echo
+        done | grep -qE 'Runner\.Worker|docker(-buildx)? (buildx )?build |buildx build '
+      }
       if [ "$(avail)" -ge "$floor" ]; then
+        exit 0
+      fi
+      if busy; then
+        echo "root has $(($(avail) / 1024)) MiB free, under the $((floor / 1024)) MiB floor; skipped: job in flight"
         exit 0
       fi
       echo "root has $(($(avail) / 1024)) MiB free, under the $((floor / 1024)) MiB floor; pruning"
       docker builder prune -af
       enough "the build cache"
       docker container prune -f
-      docker image prune -af --filter until=6h
-      enough "images older than six hours"
-      docker image prune -af --filter until=1h
-      enough "images older than an hour"
-      echo "root still has only $(($(avail) / 1024)) MiB free; images under an hour old are kept"
+      docker image prune -f --filter dangling=true
+      enough "dangling images"
+      echo "root still has only $(($(avail) / 1024)) MiB free; tagged images wait for the daily prune"
     '';
   };
   systemd.timers.docker-prune-on-pressure = {
