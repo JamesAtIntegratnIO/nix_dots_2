@@ -5,6 +5,7 @@ let
   hermesModule = import ./hermes/default.nix { inherit pkgs username lib inputs; };
   remoteDevModule = import ./remote-dev.nix { inherit pkgs lib; };
   taildropModule = import ./taildrop.nix { inherit pkgs lib username; };
+  dockerModule = import ./docker.nix { inherit pkgs lib username; };
   cyberdeckModule = import ./cyberdeck {
     inherit pkgs lib;
     hostname = osConfig.networking.hostName;
@@ -22,19 +23,7 @@ lib.mkMerge [
 
     home.packages = homePackages;
 
-    # Docker CLI plugins — the docker client only discovers subcommands like
-    # `docker compose` from ~/.docker/cli-plugins, not from $PATH.
-    # `force` because other docker installs drop their own links here; scoped
-    # to these two paths rather than a global backupFileExtension, which would
-    # make activation try to back up targets that resolve into the Nix store.
-    home.file.".docker/cli-plugins/docker-compose" = {
-      force = true;
-      source = "${pkgs.docker-compose}/libexec/docker/cli-plugins/docker-compose";
-    };
-    home.file.".docker/cli-plugins/docker-buildx" = {
-      force = true;
-      source = "${pkgs.docker-buildx}/libexec/docker/cli-plugins/docker-buildx";
-    };
+    # The docker client's configuration and its CLI plugins: ./docker.nix.
 
     programs.git = {
       enable = true;
@@ -74,5 +63,6 @@ lib.mkMerge [
   hermesModule
   remoteDevModule
   taildropModule
+  dockerModule
   cyberdeckModule
 ]
