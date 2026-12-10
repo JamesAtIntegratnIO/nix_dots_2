@@ -11,10 +11,16 @@
 # hours (01:26 to 05:54) while nobody was at the desk. The service, SSH, tmux
 # and Remote Control sessions all hit it: none of them can answer a GUI dialog.
 #
-# So the client reads a configuration of its own, in dockerConfig, whose logins
-# are plain entries in config.json (0600), and the keychain helper is no longer
-# installed. docker-registry-login below fills those entries, ghcr.io's from
-# 1Password and registry.integratn.io's from the Specmarshal license.
+# So ~/.docker/config.json keeps its logins as plain entries (0600), and the
+# keychain helper is no longer installed. docker-registry-login below fills
+# those entries, ghcr.io's from 1Password and registry.integratn.io's from the
+# Specmarshal license.
+#
+# It is the same file every process already reads, rather than a DOCKER_CONFIG
+# of its own: a session variable only reaches shells started after a fresh
+# login (hm-session-vars.sh returns early once a parent has sourced it, and
+# the Claude desktop app's shells and the service they start inherit that), so
+# a separate directory would leave the running service on the old file.
 #
 # The client only falls back to the keychain when config.json names no
 # credential store and holds no auths at all: an empty `{}` still uses
@@ -23,8 +29,7 @@
 # helper gone a stray credsStore fails at once instead of waiting on a dialog.
 let
   home = "/Users/${username}";
-  dockerConfig = "${home}/.config/docker";
-  legacyConfig = "${home}/.docker";
+  dockerConfig = "${home}/.docker";
 
   # The registries specmarshal pulls from that refuse anonymous pulls, checked
   # on 2026-12-10: registry.integratn.io (the sandbox-internal images) and
@@ -37,12 +42,10 @@ let
   ghcrToken = "op://homelab/github-packages-token/credential";
 
   # Enforced on every activation: no credential store or helper, an auths
-  # entry for each registry (an entry that already holds a login wins), and
-  # the colima context, which lives with the other contexts linked below.
+  # entry for each registry (an entry that already holds a login wins).
   normalise = pkgs.writeText "docker-config.jq" ''
     del(.credsStore, .credHelpers)
     | .auths = (${builtins.toJSON (lib.genAttrs registries (_: { }))} + (.auths // {}))
-    | .currentContext = (.currentContext // "colima")
   '';
 
   # Run by hand, at the desk, once and again whenever a token rotates. op asks
@@ -53,8 +56,6 @@ let
     name = "docker-registry-login";
     runtimeInputs = [ pkgs.docker-client ];
     text = ''
-      export DOCKER_CONFIG=${dockerConfig}
-
       if ! command -v op >/dev/null; then
         echo "docker-registry-login: the 1Password CLI (op) is not on PATH" >&2
         exit 1
@@ -78,37 +79,24 @@ in
 {
   home.packages = [ registryLogin ];
 
-  # Every zsh, login or not, sources the session variables, so the service a
-  # session starts with nohup, SSH and Remote Control sessions and tmux all get
-  # it. A shell that was already running keeps the old value until it is
-  # restarted.
-  home.sessionVariables.DOCKER_CONFIG = dockerConfig;
-
   # The client looks for subcommands like `docker compose` in
-  # $DOCKER_CONFIG/cli-plugins, not on PATH. The ~/.docker copies stay for
-  # anything that still runs without DOCKER_CONFIG.
-  home.file = lib.genAttrs
-    (lib.concatMap (dir: [ "${dir}/cli-plugins/docker-compose" "${dir}/cli-plugins/docker-buildx" ]) [ ".config/docker" ".docker" ])
-    (path: {
-      force = true;
-      source =
-        if lib.hasSuffix "docker-compose" path
-        then "${pkgs.docker-compose}/libexec/docker/cli-plugins/docker-compose"
-        else "${pkgs.docker-buildx}/libexec/docker/cli-plugins/docker-buildx";
-    });
+  # ~/.docker/cli-plugins, not on PATH. `force` because other docker installs
+  # drop their own links here; scoped to these two paths rather than a global
+  # backupFileExtension, which would make activation try to back up targets
+  # that resolve into the Nix store.
+  home.file.".docker/cli-plugins/docker-compose" = {
+    force = true;
+    source = "${pkgs.docker-compose}/libexec/docker/cli-plugins/docker-compose";
+  };
+  home.file.".docker/cli-plugins/docker-buildx" = {
+    force = true;
+    source = "${pkgs.docker-buildx}/libexec/docker/cli-plugins/docker-buildx";
+  };
 
   # config.json is the client's to write (docker login rewrites it), so it is
-  # kept up here rather than linked from the store. contexts (colima's
-  # endpoint) and buildx (the talos-bx and multi builders) are shared with
-  # ~/.docker by link, so moving the configuration loses neither.
+  # kept up here rather than linked from the store.
   home.activation.dockerConfig = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
     run mkdir -p ${dockerConfig}
-    run chmod 0700 ${dockerConfig}
-    for shared in contexts buildx; do
-      if [ ! -e ${dockerConfig}/$shared ] && [ -d ${legacyConfig}/$shared ]; then
-        run ln -s ${legacyConfig}/$shared ${dockerConfig}/$shared
-      fi
-    done
     config=${dockerConfig}/config.json
     if [ -z "''${DRY_RUN:-}" ]; then
       [ -s "$config" ] || echo '{}' > "$config"
