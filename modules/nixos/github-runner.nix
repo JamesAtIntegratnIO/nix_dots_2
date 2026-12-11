@@ -114,6 +114,10 @@ let
   # tmp-sweep module); here it is slower only because a rebuild that restarts
   # the runners empties it.
   #
+  # The gate instances are the exception since 2026-12-11: their /tmp is a
+  # tmpfs of their own (see TemporaryFileSystem below), so they leave nothing
+  # here and the sweep covers the other instances.
+  #
   # No job lasts longer than 90 minutes, so anything at the top of a runner's
   # /tmp that has sat for two hours belongs to a job that is over. It was six
   # hours until 2026-12-07: a core gate leaves ~110k inodes (~1G) in its
@@ -166,8 +170,8 @@ let
 
   runner = instance: repo: {
     name = instance;
-    # recursiveUpdate, not //: both halves set serviceOverrides.
-    value = lib.recursiveUpdate {
+    # recursiveUpdate, not //: all three parts set serviceOverrides.
+    value = lib.recursiveUpdate (lib.recursiveUpdate {
       enable = true;
       url = "https://github.com/${repo}";
       name = "ghrunner-${instance}";
@@ -236,7 +240,29 @@ let
       # sets them.
       serviceOverrides.RestrictNamespaces =
         if builtins.elem instance gateInstances then "user net" else true;
-    } (
+    } (lib.optionalAttrs (builtins.elem instance gateInstances) {
+      # The gates' /tmp and /var/tmp are RAM, not the root disk. TMPDIR is
+      # unset, so `nix develop` makes its nix-shell.XXXXXX under /tmp and
+      # everything the gate writes to TMPDIR lands there. On the disk, which
+      # pitdroid shares with every VM on pve's SATA mirror, that write load
+      # stalls behind the image builds: the same six core test files took
+      # 81 s and 110 s with TMPDIR on disk and 57 s and 68 s with TMPDIR on
+      # tmpfs, run beside live jobs (2026-12-11). Moving the checkout and
+      # node_modules to RAM as well bought nothing more (70 s, 63 s), so only
+      # the temporary directories move.
+      #
+      # PrivateTmp is off because these mounts take its place: each is the
+      # service's own and is gone when the service stops, which an ephemeral
+      # runner does after every job, so runner-tmp-sweep has nothing to sweep
+      # here. A gate leaves about 1 GiB there; 8 GiB caps a runaway at a
+      # quarter of RAM per gate, and the pages count against the service's
+      # cgroup like any other memory it uses.
+      serviceOverrides.PrivateTmp = lib.mkForce false;
+      serviceOverrides.TemporaryFileSystem = [
+        "/tmp:size=8G,mode=1777,nosuid,nodev"
+        "/var/tmp:size=2G,mode=1777,nosuid,nodev"
+      ];
+    })) (
       if runnerApp == null then
         { tokenFile = "${tokenDir}/${instance}"; }
       else
