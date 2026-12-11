@@ -160,7 +160,10 @@ let
       for i in ${lib.escapeShellArgs (builtins.attrNames instances)}; do
         busy=0
         procs=/sys/fs/cgroup/system.slice/github-runner-$i.service/cgroup.procs
-        if [ -r "$procs" ] && [ -s "$procs" ] && ps -o comm= -p "$(paste -sd, "$procs")" | grep -qx 'Runner.Worker'; then busy=1; fi
+        # cgroupfs files report a size of 0 whatever they hold, so test -s
+        # was always false and this read 0 for every runner. Read the pids.
+        pids=$(paste -sd, "$procs" 2>/dev/null)
+        if [ -n "$pids" ] && ps -o comm= -p "$pids" | grep -qx 'Runner.Worker'; then busy=1; fi
         echo "github_runner_busy{runner=\"$i\"} $busy"
       done
     } > "$tmp"
@@ -203,6 +206,19 @@ let
         DOCKER_CONFIG = "/var/lib/github-runner/${instance}/.docker";
       }
       // lib.optionalAttrs (gateCpus ? ${instance}) { SPECMARSHAL_GATE_CPUS = gateCpuCount; }
+      # Go's build and module caches default to HOME, the work dir, which the
+      # module wipes before every job, so each core gate compiled the Go
+      # standard library and golangci-lint from nothing: ~330 s of its three
+      # slowest test files (278 s cold against 64 s warm when timed by hand,
+      # 2026-12-11; the caches come to ~1.1 GB). Under cacheRoot they outlive
+      # the job like npm's cache. Each gate instance has its own, so two gates
+      # never share one. -modcacherw leaves the module cache writable, so a
+      # plain rm -rf can clear it.
+      // lib.optionalAttrs (runnerApp != null && builtins.elem instance gateInstances) {
+        GOCACHE = "${cacheRoot}/${instance}/go-build";
+        GOMODCACHE = "${cacheRoot}/${instance}/go-mod";
+        GOFLAGS = "-modcacherw";
+      }
       // lib.optionalAttrs (runnerApp != null) {
         PLAYWRIGHT_BROWSERS_PATH = "${cacheRoot}/${instance}/ms-playwright";
         npm_config_cache = "${cacheRoot}/${instance}/npm";
