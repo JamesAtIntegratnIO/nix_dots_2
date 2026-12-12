@@ -218,6 +218,14 @@ let
         GOCACHE = "${cacheRoot}/${instance}/go-build";
         GOMODCACHE = "${cacheRoot}/${instance}/go-mod";
         GOFLAGS = "-modcacherw";
+        # The same for what each gate re-fetched before its tests: the Go
+        # toolchain actions/setup-go unpacks into the runner's tool cache
+        # (~20 s; the default is _work/_tool, wiped with the work dir), and
+        # XDG_CACHE_HOME, where nix keeps its flake evaluation cache and pip
+        # its downloads (HOME/.cache otherwise, wiped likewise).
+        RUNNER_TOOL_CACHE = "${cacheRoot}/${instance}/tool-cache";
+        AGENT_TOOLSDIRECTORY = "${cacheRoot}/${instance}/tool-cache";
+        XDG_CACHE_HOME = "${cacheRoot}/${instance}/xdg";
       }
       // lib.optionalAttrs (runnerApp != null) {
         PLAYWRIGHT_BROWSERS_PATH = "${cacheRoot}/${instance}/ms-playwright";
