@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# Bootstrap Specmarshal into holocron's colima k3s from what ~/.specmarshal
+# already holds: the license, the GitHub App, the Claude token and the
+# settings, and sign-in's client id and secret (sign-in-client-id,
+# sign-in-client-secret, copied once from the homelab's specmarshal-sign-in).
+#
+# Before running: stop the host service (~/.local/bin/specmarshal-service stop)
+# and add http://127.0.0.1:8080/sign-in/callback to the callback URLs of the
+# GitHub App that sign-in client belongs to.
+# Safe to run again: every object is applied, the chart is upgraded.
+set -euo pipefail
+
+VERSION="${VERSION:-0.2.0-rc.37}"
+CTX="${CTX:-colima}"                         # never the current context
+NS="${NS:-specmarshal}"
+ADMIN="${ADMIN:-JamesAtIntegratnIO}"
+PORT="${PORT:-8080}"
+SM="${SPECMARSHAL_DIR:-$HOME/.specmarshal}"
+REG=registry.integratn.io
+
+# The colima context lives only in ~/.specmarshal/kubeconfig-colima.
+export KUBECONFIG="${KUBECONFIG:-$HOME/.kube/config}:$SM/kubeconfig-colima"
+case "$CTX" in *prod*) echo "Refusing context $CTX" >&2; exit 1 ;; esac
+
+# helm, oras and jq from nix when they are not on PATH.
+if [ -z "${BOOTSTRAP_IN_NIX:-}" ] && { ! command -v helm || ! command -v oras || ! command -v jq; } >/dev/null 2>&1; then
+  export BOOTSTRAP_IN_NIX=1
+  exec nix shell nixpkgs#kubernetes-helm nixpkgs#oras nixpkgs#jq -c bash "$0" "$@"
+fi
+
+say() { printf '\n==> %s\n' "$*"; }
+k() { kubectl --context "$CTX" -n "$NS" "$@"; }
+apply() { kubectl --context "$CTX" -n "$NS" apply -f -; }
+
+W="$(mktemp -d)"
+chmod 700 "$W"
+trap 'rm -rf "$W"' EXIT
+
+say "Checking the host service is stopped"
+if pgrep -f 'specmarshal/dist/main.js serve' >/dev/null; then
+  echo "The host service is still running. Stop it first: ~/.local/bin/specmarshal-service stop" >&2
+  exit 1
+fi
+for f in license github-app.json github-app-key.pem CLAUDE_CODE_OAUTH_TOKEN settings.json sign-in-client-id sign-in-client-secret; do
+  [ -s "$SM/$f" ] || { echo "Missing $SM/$f" >&2; exit 1; }
+done
+
+say "Logging helm and oras in to $REG with the license"
+jq -r .key "$SM/license" > "$W/license-key"
+helm registry login "$REG" --username license --password-stdin < "$W/license-key" >/dev/null
+oras login "$REG" --username license --password-stdin < "$W/license-key" >/dev/null
+
+say "Reading the internal orchestrator's digest for $VERSION"
+oras pull "$REG/integratn/compose/specmarshal-internal:$VERSION" -o "$W/compose" >/dev/null
+DIGEST="$(grep -rhoE 'specmarshal-internal@sha256:[0-9a-f]{64}' "$W/compose" | head -1 | cut -d@ -f2)"
+[ -n "$DIGEST" ] || { echo "No internal orchestrator digest in the $VERSION compose file" >&2; exit 1; }
+echo "$DIGEST"
+
+say "Namespace $NS on $CTX"
+kubectl --context "$CTX" create namespace "$NS" --dry-run=client -o yaml | kubectl --context "$CTX" apply -f -
+kubectl --context "$CTX" label namespace "$NS" pod-security.kubernetes.io/enforce=restricted --overwrite
+
+say "Secrets"
+# Registry pull secret (orchestrator and sandbox images), built without the key on a command line.
+jq -n --arg reg "$REG" --rawfile key "$W/license-key" \
+  '{auths: {($reg): {username: "license", password: ($key|rtrimstr("\n")), auth: ("license:" + ($key|rtrimstr("\n")) | @base64)}}}' \
+  > "$W/dockerconfig.json"
+k create secret generic specmarshal-registry --type=kubernetes.io/dockerconfigjson \
+  --from-file=.dockerconfigjson="$W/dockerconfig.json" --dry-run=client -o yaml | apply
+
+k create secret generic specmarshal-license --from-file=key="$W/license-key" --dry-run=client -o yaml | apply
+
+jq -r .appId "$SM/github-app.json" | tr -d '\n' > "$W/app-id"
+jq -r .installationId "$SM/github-app.json" | tr -d '\n' > "$W/installation-id"
+k create secret generic specmarshal-github-app \
+  --from-file=app-id="$W/app-id" --from-file=installation-id="$W/installation-id" \
+  --from-file=private-key="$SM/github-app-key.pem" --dry-run=client -o yaml | apply
+
+# Credentials: the Claude token plus every machine setting that still means
+# something in-cluster, as SPECMARSHAL_* variables. The chart sets the launcher,
+# namespace, pull secret and storage limit itself; notify is a macOS command.
+{
+  printf 'CLAUDE_CODE_OAUTH_TOKEN=%s\n' "$(tr -d '\n' < "$SM/CLAUDE_CODE_OAUTH_TOKEN")"
+  jq -r '
+    to_entries[]
+    | select(.key | IN("launcher","kubernetesNamespace","kubernetesPullSecret","kubernetesEphemeralStorageLimit","notify","baseUrl","artifacts") | not)
+    | select(.value | type | IN("string","number","boolean"))
+    | select(.value != "")
+    | "SPECMARSHAL_" + (.key | gsub("(?<c>[A-Z])"; "_\(.c)") | ascii_upcase) + "=" + (.value | tostring)
+  ' "$SM/settings.json"
+} > "$W/credentials.env"
+echo "Settings carried over:"; grep -o '^SPECMARSHAL_[A-Z_]*=[^ ]*' "$W/credentials.env" | sed 's/^/  /'
+k create secret generic specmarshal-credentials --from-env-file="$W/credentials.env" --dry-run=client -o yaml | apply
+
+# Sign-in's client id and secret, copied once from the homelab's
+# specmarshal-sign-in Secret into ~/.specmarshal.
+k create secret generic specmarshal-sign-in \
+  --from-file=client-id="$SM/sign-in-client-id" --from-file=client-secret="$SM/sign-in-client-secret" \
+  --dry-run=client -o yaml | apply
+
+say "Values"
+STORAGE="$(jq -r '.kubernetesEphemeralStorageLimit // "10Gi"' "$SM/settings.json")"
+cat > "$W/values.yaml" <<VALUES
+image:
+  repository: $REG/integratn/specmarshal-internal
+  digest: $DIGEST
+  pullSecret: specmarshal-registry
+credentials:
+  secret: specmarshal-credentials
+license:
+  secret: specmarshal-license
+githubApp:
+  secret: specmarshal-github-app
+signIn:
+  webUrl: http://127.0.0.1:$PORT
+  admins: [$ADMIN]
+  clientSecret:
+    name: specmarshal-sign-in
+iterations:
+  ephemeralStorageLimit: $STORAGE
+projects: |
+  https://github.com/IntegratnIO/specmarshal
+  https://github.com/IntegratnIO/specmarshal-pro
+  https://github.com/IntegratnIO/specmarshal-registry
+  https://github.com/IntegratnIO/testing-backend
+  https://github.com/IntegratnIO/testing-frontend
+VALUES
+mkdir -p "$HOME/.local/share/specmarshal-k3s"
+cp "$W/values.yaml" "$HOME/.local/share/specmarshal-k3s/values.yaml"
+echo "Kept a copy at ~/.local/share/specmarshal-k3s/values.yaml"
+
+say "Installing the chart $VERSION"
+helm upgrade --install specmarshal "oci://$REG/integratn/charts/specmarshal" \
+  --version "$VERSION" --kube-context "$CTX" --namespace "$NS" --values "$W/values.yaml"
+
+say "Waiting for the pod"
+if ! k rollout status deployment/specmarshal --timeout=5m; then
+  k get pods
+  k logs deployment/specmarshal --all-containers --tail=40 || true
+  exit 1
+fi
+
+say "Ready. Surface at http://127.0.0.1:$PORT (Ctrl-C ends the port-forward)"
+exec kubectl --context "$CTX" -n "$NS" port-forward service/specmarshal "$PORT:4200"
