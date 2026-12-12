@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# Create the Kubernetes Secrets the Specmarshal Helm chart (specmarshal-pro
+# deploy/chart/specmarshal) names, from what ~/.specmarshal already holds on
+# holocron. It never prints a secret value: only names, key names and lengths.
+#
+#   specmarshal-k8s-bootstrap --context <ctx> --namespace <ns> [--apply]
+#                             [--sign-in-from <ctx>/<ns>] [--create-namespace]
+#
+# Without --apply it is a dry run: it builds every Secret, validates it against
+# the cluster (server-side dry run) and prints what it would write.
+#
+# Secrets written (the chart's value that points at each in brackets):
+#   specmarshal-license      key=<license key>                [license.secret]
+#   specmarshal-github-app   app-id, private-key, installation-id [githubApp.secret]
+#   specmarshal-registry     .dockerconfigjson for registry.integratn.io,
+#                            user "license", password = the license key
+#                            (what `specmarshal license login` uses)  [image.pullSecret]
+#   specmarshal-credentials  CLAUDE_CODE_OAUTH_TOKEN plus the machine settings
+#                            as SPECMARSHAL_* variables               [credentials.secret]
+#   specmarshal-sign-in      client-id, client-secret, copied from another
+#                            cluster's Secret (only with --sign-in-from;
+#                            holocron has no sign-in of its own)  [signIn.clientSecret.name]
+#
+# It also writes values-bootstrap.yaml (no secrets) next to where it is run,
+# wiring those names into the chart.
+set -euo pipefail
+
+SM_HOME="${SPECMARSHAL_HOME:-$HOME/.specmarshal}"
+CTX="" NS="" APPLY=0 SIGN_IN_FROM="" CREATE_NS=0
+REGISTRY=registry.integratn.io
+
+die() { printf 'specmarshal-k8s-bootstrap: %s\n' "$*" >&2; exit 1; }
+usage() { sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+
+while (($#)); do
+  case "$1" in
+    --context) CTX="${2:-}"; shift 2 ;;
+    --namespace|-n) NS="${2:-}"; shift 2 ;;
+    --apply) APPLY=1; shift ;;
+    --sign-in-from) SIGN_IN_FROM="${2:-}"; shift 2 ;;
+    --create-namespace) CREATE_NS=1; shift ;;
+    -h|--help) usage 0 ;;
+    *) die "unknown argument: $1 (see --help)" ;;
+  esac
+done
+
+# The default context on holocron is a GKE production cluster: never fall back
+# to it. Both must be named.
+[[ -n "$CTX" && -n "$NS" ]] || die "--context and --namespace are both required"
+CONTEXTS=$(kubectl config get-contexts -o name)
+grep -qxF "$CTX" <<<"$CONTEXTS" || die "no kubectl context named $CTX"
+case "$CTX" in *prod*) die "refusing context $CTX: it looks like production" ;; esac
+
+for f in license github-app.json github-app-key.pem CLAUDE_CODE_OAUTH_TOKEN settings.json; do
+  [[ -s "$SM_HOME/$f" ]] || die "missing $SM_HOME/$f"
+done
+command -v jq >/dev/null || die "jq is needed"
+
+k() { kubectl --context "$CTX" -n "$NS" "$@"; }
+
+if ! kubectl --context "$CTX" get ns "$NS" >/dev/null 2>&1; then
+  if ((CREATE_NS && APPLY)); then
+    kubectl --context "$CTX" create ns "$NS" >/dev/null
+    echo "created namespace $NS"
+  elif ((CREATE_NS)); then
+    echo "would create namespace $NS (dry run: Secrets are validated client-side only)"
+  else
+    die "namespace $NS does not exist on $CTX (pass --create-namespace)"
+  fi
+fi
+
+# Everything secret goes through files in a private temp dir, never argv.
+umask 077
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+
+# --- values, read without printing ---------------------------------------
+LICENSE_KEY=$(jq -er '.key' "$SM_HOME/license") || die "no .key in $SM_HOME/license"
+APP_ID=$(jq -er '.appId|tostring' "$SM_HOME/github-app.json")
+INSTALL_ID=$(jq -er '.installationId|tostring' "$SM_HOME/github-app.json")
+TOKEN=$(tr -d '[:space:]"'"'" < "$SM_HOME/CLAUDE_CODE_OAUTH_TOKEN")
+TOKEN=${TOKEN#export}; TOKEN=${TOKEN#CLAUDE_CODE_OAUTH_TOKEN=}
+[[ -n "$TOKEN" ]] || die "empty Claude token"
+grep -q 'BEGIN .*PRIVATE KEY' "$SM_HOME/github-app-key.pem" || die "github-app-key.pem is not a PEM private key"
+
+# --- build the Secrets ----------------------------------------------------
+mkdir -p "$WORK/license" "$WORK/app" "$WORK/cred"
+printf '%s' "$LICENSE_KEY" > "$WORK/license/key"
+printf '%s' "$APP_ID" > "$WORK/app/app-id"
+printf '%s' "$INSTALL_ID" > "$WORK/app/installation-id"
+cp "$SM_HOME/github-app-key.pem" "$WORK/app/private-key"
+printf '%s' "$TOKEN" > "$WORK/cred/CLAUDE_CODE_OAUTH_TOKEN"
+
+# Machine settings worth carrying into the pod, as the SPECMARSHAL_* variables
+# the core reads (camelCase key -> UPPER_SNAKE). Left out on purpose: launcher,
+# kubernetesNamespace, kubernetesPullSecret and the ephemeral limit (the chart
+# sets them), sandbox (the kubernetes launcher always isolates), notify (an
+# osascript desktop notification), and empty values.
+CARRY='implementModel implementEffort reviewModel reviewEffort answerModel attemptCap iterationBudget spendCeiling width agent provider silenceTimeout iterationTimeout repairContext collisionIgnore'
+for key in $CARRY; do
+  val=$(jq -r --arg k "$key" '.[$k] // empty | tostring' "$SM_HOME/settings.json")
+  [[ -n "$val" ]] || continue
+  name="SPECMARSHAL_$(printf '%s' "$key" | sed -E 's/([a-z0-9])([A-Z])/\1_\2/g' | tr '[:lower:]' '[:upper:]')"
+  printf '%s' "$val" > "$WORK/cred/$name"
+done
+
+jq -n --arg reg "$REGISTRY" --arg pw "$LICENSE_KEY" \
+  '{auths: {($reg): {username: "license", password: $pw, auth: ("license:" + $pw | @base64)}}}' \
+  > "$WORK/dockerconfig.json"
+
+render() { # name type args...
+  local name=$1; shift
+  kubectl create secret "$@" --dry-run=client -o json \
+    | jq --arg n "$name" '.type //= "Opaque" | .metadata = {name: $n, labels: {"app.kubernetes.io/part-of": "specmarshal", "app.kubernetes.io/managed-by": "specmarshal-k8s-bootstrap"}}' \
+    > "$WORK/$name.json"
+}
+render specmarshal-license     generic specmarshal-license --from-file="$WORK/license"
+render specmarshal-github-app  generic specmarshal-github-app --from-file="$WORK/app"
+render specmarshal-credentials generic specmarshal-credentials --from-file="$WORK/cred"
+render specmarshal-registry    generic specmarshal-registry --type=kubernetes.io/dockerconfigjson \
+  --from-file=.dockerconfigjson="$WORK/dockerconfig.json"
+
+if [[ -n "$SIGN_IN_FROM" ]]; then
+  src_ctx=${SIGN_IN_FROM%/*}; src_ns=${SIGN_IN_FROM##*/}
+  [[ "$src_ctx" != "$SIGN_IN_FROM" ]] || die "--sign-in-from wants <context>/<namespace>"
+  kubectl --context "$src_ctx" -n "$src_ns" get secret specmarshal-sign-in -o json \
+    | jq '{apiVersion, kind, type, data: (.data | {"client-id", "client-secret"}),
+           metadata: {name: "specmarshal-sign-in", labels: {"app.kubernetes.io/part-of": "specmarshal", "app.kubernetes.io/managed-by": "specmarshal-k8s-bootstrap"}}}' \
+    > "$WORK/specmarshal-sign-in.json" || die "could not read specmarshal-sign-in from $SIGN_IN_FROM"
+fi
+
+# --- show (names and lengths only), then dry-run or apply -----------------
+echo "target: context $CTX, namespace $NS ($([[ $APPLY == 1 ]] && echo APPLY || echo dry run))"
+for f in "$WORK"/specmarshal-*.json; do
+  jq -r '"  \(.metadata.name) (\(.type)): " + ([.data|to_entries[]|"\(.key)[\(.value|@base64d|length)]"]|join(" "))' "$f"
+done
+
+DRY=(--dry-run=server)
+((APPLY)) && DRY=()
+if ((CREATE_NS && !APPLY)) && ! kubectl --context "$CTX" get ns "$NS" >/dev/null 2>&1; then
+  DRY=(--dry-run=client)
+fi
+for f in "$WORK"/specmarshal-*.json; do
+  k apply "${DRY[@]}" -f "$f" | sed 's/^/  /'
+done
+
+# --- chart values that wire them in (no secrets) --------------------------
+PROJECTS=$(for f in "$SM_HOME"/projects/*.yaml; do awk '/repository:/{print $2}' "$f"; done | paste -sd, -)
+cat > values-bootstrap.yaml <<EOF
+# Written by specmarshal-k8s-bootstrap $(date -u +%FT%TZ) for $CTX/$NS. No secrets.
+image:
+  pullSecret: specmarshal-registry
+projects: "$PROJECTS"
+credentials:
+  secret: specmarshal-credentials
+license:
+  secret: specmarshal-license
+githubApp:
+  secret: specmarshal-github-app
+iterations:
+  ephemeralStorageLimit: $(jq -r '.kubernetesEphemeralStorageLimit // "10Gi"' "$SM_HOME/settings.json")
+signIn:
+  admins: [JamesAtIntegratnIO]
+  webUrl: ""        # the https address people reach the surface at
+  clientSecret:
+    name: $([[ -n "$SIGN_IN_FROM" ]] && echo specmarshal-sign-in || echo '""   # sign-in is required: pass --sign-in-from or create specmarshal-sign-in')
+EOF
+echo "wrote $(pwd)/values-bootstrap.yaml"
+((APPLY)) || echo "dry run only: re-run with --apply to write the Secrets"
