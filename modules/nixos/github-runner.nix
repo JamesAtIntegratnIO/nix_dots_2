@@ -437,6 +437,17 @@ in
   # from cache keeps the old one. So it skips any tick on which a runner job
   # or an image build is in flight (the next quiet tick prunes), and it takes
   # dangling images only; the daily prune takes the rest.
+  #
+  # Skipping every busy tick turned out to mean never: five ephemeral runners
+  # are almost never all idle at once, and on 2026-12-11 the root filesystem
+  # reached 0 bytes free with 195 GB of dangling images (1245 images) while
+  # every tick logged "skipped: job in flight"; jobs failed with ENOSPC. So
+  # the two steps that cannot take what a job is using now run on every tick
+  # under the floor, busy or not: dangling images (no tag, so no job can name
+  # them) and build cache unused for six hours (BuildKit never prunes a record
+  # a build holds, and six hours is far past any job). Only the steps that
+  # broke the builds on 2026-12-09, all of the build cache and stopped
+  # containers, still wait for a quiet tick.
   systemd.services.docker-prune-on-pressure = {
     description = "Give Docker's disk back in steps when the disk runs low";
     after = [ "docker.service" ];
@@ -464,16 +475,19 @@ in
       if [ "$(avail)" -ge "$floor" ]; then
         exit 0
       fi
+      echo "root has $(($(avail) / 1024)) MiB free, under the $((floor / 1024)) MiB floor; pruning"
+      docker image prune -f --filter dangling=true
+      enough "dangling images"
+      docker builder prune -f --filter until=6h
+      enough "build cache unused for six hours"
       if busy; then
-        echo "root has $(($(avail) / 1024)) MiB free, under the $((floor / 1024)) MiB floor; skipped: job in flight"
+        echo "root still has $(($(avail) / 1024)) MiB free; the rest waits: job in flight"
         exit 0
       fi
-      echo "root has $(($(avail) / 1024)) MiB free, under the $((floor / 1024)) MiB floor; pruning"
       docker builder prune -af
       enough "the build cache"
       docker container prune -f
-      docker image prune -f --filter dangling=true
-      enough "dangling images"
+      enough "stopped containers"
       echo "root still has only $(($(avail) / 1024)) MiB free; tagged images wait for the daily prune"
     '';
   };
