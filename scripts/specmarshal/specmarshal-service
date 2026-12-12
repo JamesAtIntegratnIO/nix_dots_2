@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# Start, stop and check the Specmarshal service on holocron, on the
+# Kubernetes launcher (colima k3s).
+#
+#   specmarshal-service start | stop [--now] | restart | status | logs
+#
+# The Claude Code OAuth token is read from ~/.specmarshal/CLAUDE_CODE_OAUTH_TOKEN
+# (a bare token, or a CLAUDE_CODE_OAUTH_TOKEN=... line). It is never printed.
+# The log is kept outside ~/.specmarshal: core's test suite refuses any file in
+# the real Specmarshal home that a service is not known to write.
+set -euo pipefail
+
+SM_HOME="$HOME/.specmarshal"
+TOKEN_FILE="$SM_HOME/CLAUDE_CODE_OAUTH_TOKEN"
+KUBECONFIG_FILE="$SM_HOME/kubeconfig-colima"
+LOG="$HOME/Library/Logs/specmarshal/serve.log"
+PIDFILE="$SM_HOME/serve.pid"
+PORT=8080
+CTX=colima
+NS=specmarshal-agents
+PULL_SECRET=sandbox-pull
+HEALTH="http://127.0.0.1:$PORT/healthz"
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'specmarshal-service: %s\n' "$*" >&2; exit 1; }
+
+# The running serve's pid: the pid file if it names a live serve, else a search.
+serve_pid() {
+  local pid
+  if [[ -f "$PIDFILE" ]]; then
+    pid=$(<"$PIDFILE")
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null && ps -o command= -p "$pid" | grep -q ' serve'; then
+      echo "$pid"; return 0
+    fi
+  fi
+  pgrep -f 'specmarshal/dist/main\.js serve' | head -1 || true
+}
+
+health_code() { curl -s -o /dev/null -m 3 -w '%{http_code}' "$HEALTH" 2>/dev/null || true; }
+
+node_ready() {
+  kubectl --kubeconfig "$KUBECONFIG_FILE" --context "$CTX" get node colima \
+    -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null | grep -qx True
+}
+
+load_token() {
+  [[ -s "$TOKEN_FILE" ]] || die "no token: $TOKEN_FILE is missing or empty"
+  chmod 600 "$TOKEN_FILE"
+  local raw
+  if grep -q '^[[:space:]]*\(export[[:space:]]\+\)\?CLAUDE_CODE_OAUTH_TOKEN=' "$TOKEN_FILE"; then
+    raw=$(grep -m1 '^[[:space:]]*\(export[[:space:]]\+\)\?CLAUDE_CODE_OAUTH_TOKEN=' "$TOKEN_FILE" | sed -E 's/^[^=]*=//')
+  else
+    raw=$(<"$TOKEN_FILE")
+  fi
+  raw=$(printf '%s' "$raw" | tr -d '[:space:]"'"'")
+  [[ -n "$raw" ]] || die "no token value found in $TOKEN_FILE"
+  export CLAUDE_CODE_OAUTH_TOKEN="$raw"
+}
+
+cmd_start() {
+  local pid
+  pid=$(serve_pid)
+  [[ -z "$pid" ]] || die "already running (pid $pid); use restart"
+
+  [[ -f "$KUBECONFIG_FILE" ]] || die "missing $KUBECONFIG_FILE"
+  export KUBECONFIG="$KUBECONFIG_FILE"
+  load_token
+  # A stray API key would switch Claude Code to API billing.
+  unset ANTHROPIC_API_KEY
+
+  say "waiting for node colima to be Ready…"
+  local tried_start=0 i
+  for i in $(seq 1 24); do
+    node_ready && break
+    if (( tried_start == 0 )) && ! kubectl --context "$CTX" get node colima >/dev/null 2>&1; then
+      say "node colima not found; running 'colima kubernetes start' once"
+      colima kubernetes start || true
+      tried_start=1
+    fi
+    sleep 5
+  done
+  node_ready || die "node colima is not Ready after 120s"
+
+  kubectl --context "$CTX" get ns "$NS" >/dev/null 2>&1 \
+    || die "namespace $NS is missing (create it and the $PULL_SECRET secret first)"
+  kubectl --context "$CTX" -n "$NS" get secret "$PULL_SECRET" >/dev/null 2>&1 \
+    || die "secret $NS/$PULL_SECRET is missing (kubectl create secret docker-registry …)"
+
+  local launcher
+  launcher=$(specmarshal configure 2>/dev/null | awk '$1=="launcher"{print $2}')
+  [[ "$launcher" == kubernetes ]] || say "note: launcher setting is '${launcher:-unknown}', not kubernetes"
+
+  # Run from $HOME, detached, appending to the log (which holds the capability URL).
+  cd "$HOME"
+  mkdir -p "$(dirname "$LOG")"
+  printf '\n=== %s specmarshal-service start ===\n' "$(date -u +%FT%TZ)" >>"$LOG"
+  nohup specmarshal serve --web "$PORT" >>"$LOG" 2>&1 </dev/null &
+  pid=$!
+  disown "$pid" 2>/dev/null || true
+  echo "$pid" >"$PIDFILE"
+
+  for i in $(seq 1 60); do
+    [[ "$(health_code)" == 200 ]] && break
+    kill -0 "$pid" 2>/dev/null || { tail -n 30 "$LOG"; die "serve exited during start"; }
+    sleep 1
+  done
+  if [[ "$(health_code)" != 200 ]]; then
+    tail -n 30 "$LOG"
+    die "healthz did not answer 200 within 60s (pid $pid still running)"
+  fi
+  say "started: pid $pid, http://127.0.0.1:$PORT, log $LOG"
+}
+
+wait_exit() { # pid seconds
+  local i
+  for ((i = 0; i < $2; i++)); do kill -0 "$1" 2>/dev/null || return 0; sleep 1; done
+  return 1
+}
+
+cmd_stop() {
+  local now=0 pid
+  [[ "${1:-}" == --now ]] && now=1
+  pid=$(serve_pid)
+  if [[ -z "$pid" ]]; then say "not running"; rm -f "$PIDFILE"; return 0; fi
+
+  # serve winds down on the first interrupt (finishes runs in flight, takes
+  # nothing new) and stops hard on the second (cancels them).
+  kill -INT "$pid"
+  if (( now )); then
+    sleep 2
+    kill -INT "$pid" 2>/dev/null || true
+    say "hard stop sent to pid $pid; waiting up to 30s"
+    if ! wait_exit "$pid" 30; then
+      say "still alive; sending SIGKILL"
+      kill -KILL "$pid" 2>/dev/null || true
+      wait_exit "$pid" 5 || die "pid $pid would not die"
+    fi
+  else
+    say "wind-down sent to pid $pid; runs in flight finish first (up to 15 min)"
+    if ! wait_exit "$pid" 900; then
+      say "still draining after 15 min (pid $pid). 'specmarshal-service stop --now' cancels the runs."
+      return 1
+    fi
+  fi
+  rm -f "$PIDFILE"
+  say "stopped"
+}
+
+cmd_status() {
+  local pid code pods
+  pid=$(serve_pid)
+  if [[ -n "$pid" ]]; then say "serve:    running (pid $pid)"; else say "serve:    not running"; fi
+  code=$(health_code)
+  say "healthz:  ${code:-no answer}"
+  if node_ready; then say "node:     colima Ready"; else say "node:     colima NOT Ready"; fi
+  pods=$(kubectl --context "$CTX" -n "$NS" get pods --field-selector=status.phase=Running --no-headers 2>/dev/null | wc -l | tr -d ' ')
+  say "pods:     $pods running in $NS"
+  if [[ -f "$LOG" ]]; then
+    say "log:      $LOG"
+    # The capability URL is a credential: keep it out of the status view.
+    tail -n 5 "$LOG" | sed -E 's/(specmarshal_capability=)[^[:space:]&"]+/\1<hidden>/g'
+  fi
+}
+
+case "${1:-}" in
+  start)   cmd_start ;;
+  stop)    shift; cmd_stop "${1:-}" ;;
+  restart) shift; cmd_stop "${1:-}"; cmd_start ;;
+  status)  cmd_status ;;
+  logs)    exec tail -f "$LOG" ;;
+  *)       say "usage: specmarshal-service start | stop [--now] | restart [--now] | status | logs"; exit 2 ;;
+esac
