@@ -3,6 +3,16 @@ let
   runnerUser = "ghrunner";
   runnerHome = "/Users/${runnerUser}";
 
+  # A job's checkout and its temporary files, per instance. The `.noindex`
+  # suffix is what keeps Spotlight out of them: an `npm ci` writes tens of
+  # thousands of files a run, and indexing that churn grew fseventsd to 45 GB
+  # on 2026-12-15. A `.metadata_never_index` file does not do this on current
+  # macOS: tested that day, a folder holding one was still indexed while a
+  # `.noindex` folder beside it was not. The suffix is on the directory itself,
+  # so it survives the wipe before every job, which the file would not.
+  workDir = "_work.noindex";
+  tmpDir = "_tmp.noindex";
+
   # Each registered runner instance, as a directory under
   # ${runnerHome}/actions-runner. A runner's scope is fixed when it is
   # registered and no workflow can widen it. The specmarshal instances are
@@ -68,10 +78,12 @@ let
       # config.sh refuses to overwrite. Runner 2.33x also keeps
       # .runner_migrated and .credentials_migrated copies, and config.sh
       # counts either one as "already configured".
-      find _work -mindepth 1 -delete 2>/dev/null || true
-      rm -rf .docker _tmp .runner .credentials .credentials_rsaparams \
+      # _work and _tmp are what the instances used before ${workDir} and
+      # ${tmpDir}; removing them is a no-op once they are gone.
+      find ${workDir} -mindepth 1 -delete 2>/dev/null || true
+      rm -rf .docker ${tmpDir} _work _tmp .runner .credentials .credentials_rsaparams \
         .runner_migrated .credentials_migrated
-      mkdir -p _work .docker _tmp
+      mkdir -p ${workDir} .docker ${tmpDir}
 
       b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
       now=$(date +%s)
@@ -90,7 +102,7 @@ let
         --token "$registration" \
         --name holocron-${instance} \
         --labels nix \
-        --work _work
+        --work ${workDir}
       exec ./run.sh
     '';
 
@@ -154,7 +166,7 @@ let
         }
         # The instance's own temporary directory, emptied before every job,
         # rather than the account's /var/folders one all instances share.
-        // lib.optionalAttrs (runnerApp != null) { TMPDIR = "${dir}/_tmp"; };
+        // lib.optionalAttrs (runnerApp != null) { TMPDIR = "${dir}/${tmpDir}"; };
       };
     };
   # github_runner_up (the instance's daemon is running) and github_runner_busy
