@@ -37,7 +37,10 @@ let
 
   # Cloud provider CLIs
   cloud = with pkgs; [
-    google-cloud-sdk
+    # gke-gcloud-auth-plugin: kubectl needs it to authenticate to GKE clusters.
+    (google-cloud-sdk.withExtraComponents [
+      google-cloud-sdk.components.gke-gcloud-auth-plugin
+    ])
   ];
 
   # ~/.docker/config.json sets credsStore "osxkeychain". OrbStack used to
