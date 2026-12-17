@@ -437,6 +437,17 @@ in
   # from cache keeps the old one. So it skips any tick on which a runner job
   # or an image build is in flight (the next quiet tick prunes), and it takes
   # dangling images only; the daily prune takes the rest.
+  #
+  # Skipping every busy tick was its own outage. On 2026-12-17 core and Pro
+  # gates ran back to back, so no tick was quiet: the disk ran out mid-job at
+  # 06:22Z and 06:56Z, the runners died writing their own logs ("No space left
+  # on device", Runner.Worker core dumps), and docker held 113G of untagged
+  # images and 34G of build cache that no job was using. So a busy tick now
+  # takes what cannot belong to a job in flight: dangling images (a build
+  # tags what it makes, and a running container's image is never dangling)
+  # and build cache no build has used for two hours (a build in flight is
+  # using its records now, so `until` leaves its leases alone). The full
+  # builder prune and container prune still wait for a quiet tick.
   systemd.services.docker-prune-on-pressure = {
     description = "Give Docker's disk back in steps when the disk runs low";
     after = [ "docker.service" ];
@@ -455,17 +466,24 @@ in
       # A job in flight: a runner's worker, or an image build. Read from /proc,
       # so it needs nothing but coreutils and grep. buildkitd itself runs all
       # the time in the buildx builders' containers, so it is not a sign.
+      # grep -q stops reading at the first match, so the loop's later writes
+      # hit a closed pipe; those "write error" lines were noise in the journal.
       busy() {
         for cmdline in /proc/[0-9]*/cmdline; do
           tr '\0' ' ' 2>/dev/null < "$cmdline"
           echo
-        done | grep -qE 'Runner\.Worker|docker(-buildx)? (buildx )?build |buildx build '
+        done 2>/dev/null | grep -qE 'Runner\.Worker|docker(-buildx)? (buildx )?build |buildx build '
       }
       if [ "$(avail)" -ge "$floor" ]; then
         exit 0
       fi
       if busy; then
-        echo "root has $(($(avail) / 1024)) MiB free, under the $((floor / 1024)) MiB floor; skipped: job in flight"
+        echo "root has $(($(avail) / 1024)) MiB free, under the $((floor / 1024)) MiB floor; job in flight, so only what no job holds"
+        docker image prune -f --filter dangling=true
+        enough "dangling images"
+        docker builder prune -f --filter until=2h
+        enough "build cache idle for two hours"
+        echo "root still has only $(($(avail) / 1024)) MiB free; the rest waits for a quiet tick"
         exit 0
       fi
       echo "root has $(($(avail) / 1024)) MiB free, under the $((floor / 1024)) MiB floor; pruning"
