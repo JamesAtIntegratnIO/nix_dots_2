@@ -6,7 +6,6 @@ let
   remoteDevModule = import ./remote-dev.nix { inherit pkgs lib; };
   taildropModule = import ./taildrop.nix { inherit pkgs lib username; };
   dockerModule = import ./docker.nix { inherit pkgs lib username; };
-  idrac6ConsoleModule = import ./idrac6-console.nix { inherit pkgs lib; };
   cyberdeckModule = import ./cyberdeck {
     inherit pkgs lib;
     hostname = osConfig.networking.hostName;
@@ -65,6 +64,7 @@ lib.mkMerge [
   remoteDevModule
   taildropModule
   dockerModule
-  idrac6ConsoleModule
+  # Dell iDRAC6 virtual console launcher (github.com/JamesAtIntegratnIO/idrac6-console).
+  { home.packages = [ inputs.idrac6-console.packages.${pkgs.stdenv.hostPlatform.system}.default ]; }
   cyberdeckModule
 ]
