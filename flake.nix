@@ -85,6 +85,13 @@
         modules = [ ./hosts/pitdroid ];
       };
 
+      # A second x86_64 runner host like pitdroid, on pve2 (the R710).
+      nixosConfigurations.gonkdroid = nixpkgs.lib.nixosSystem {
+        inherit system;
+        specialArgs = { inherit inputs; };
+        modules = [ ./hosts/gonkdroid ];
+      };
+
       # The homelab's Postgres server, a VM next to pitdroid on Proxmox.
       nixosConfigurations.datacron = nixpkgs.lib.nixosSystem {
         inherit system;
