@@ -59,6 +59,13 @@ let
   # --replace (which takes the name over from the old registration), and execs
   # run.sh. Any failure exits non-zero, and launchd tries again after its
   # throttle interval.
+  # The labels an instance registers with. Only `specmarshal` carries `gate`,
+  # so a repository's GATE_RUNNER that names `gate` runs one gate at a time on
+  # this Mac, beside the service; the other instances keep the image legs and
+  # the light jobs. An ephemeral runner re-registers for every job, so a label
+  # added through the API would be gone after one job: it has to be here.
+  labelsFor = instance: if instance == "specmarshal" then "nix,gate" else "nix";
+
   ephemeralRunner = instance:
     let
       dir = "${runnerHome}/actions-runner/${instance}";
@@ -101,7 +108,7 @@ let
         --url https://github.com/${scope} \
         --token "$registration" \
         --name holocron-${instance} \
-        --labels nix \
+        --labels ${labelsFor instance} \
         --work ${workDir}
       exec ./run.sh
     '';
