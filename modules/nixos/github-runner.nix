@@ -1,5 +1,14 @@
-{ pkgs, lib, ... }:
+{
+  config,
+  pkgs,
+  lib,
+  ...
+}:
 let
+  # What differs between the hosts that import this module. The defaults are
+  # pitdroid's, so pitdroid sets nothing; see the options at the bottom.
+  cfg = config.integratn.githubRunners;
+
   runnerUser = "ghrunner";
 
   # Scope is fixed at registration and one instance takes one job at a time.
@@ -18,7 +27,7 @@ let
   # timed its slowest tests out (2026-10-07, with twelve vCPU and 32G). Five
   # instances cap what runs at once: at worst both gate instances and three
   # builds, and the rest of a wave queues behind them.
-  specmarshalInstanceNumbers = [ 1 2 3 7 8 ];
+  specmarshalInstanceNumbers = cfg.specmarshalInstanceNumbers;
 
   # The verification gates of the core, pro and the registry run here rather
   # than on the Mac, which also runs the service and its sandboxes and timed
@@ -27,7 +36,7 @@ let
   # GitHub queues a third gate behind them rather than starting it beside them
   # (a workflow concurrency group cannot do this: it cancels what is waiting).
   # They still take any other Linux job when no gate is waiting.
-  gateInstances = [ "specmarshal-7" "specmarshal-8" ];
+  gateInstances = builtins.attrNames gateCpus;
 
   # Even two gates alone overran the twelve vCPU: each starts a test worker per
   # core it sees, and an image build beside them made it several processes per
@@ -37,28 +46,25 @@ let
   # runs on four cores rather than twelve, slower but never starved. Node sizes
   # its workers to the set through os.availableParallelism(), and the gate also
   # reads SPECMARSHAL_GATE_CPUS and prints it in its log.
-  gateCpus = {
-    "specmarshal-7" = "0-3";
-    "specmarshal-8" = "4-7";
-  };
-  gateCpuCount = "4";
+  gateCpus = cfg.gateCpus;
+  gateCpuCount = cfg.gateCpuCount;
   # The image jobs, runwright, dockerd and every container. Builds run in
   # buildkit containers and the gates' tests start containers of their own;
   # docker puts those in scopes of their own beside docker.service, not in it
   # or in the runner that asked for them, so they get a slice (dockerSlice).
-  sharedCpus = "8-11";
+  sharedCpus = cfg.sharedCpus;
   dockerSlice = "docker-containers";
 
-  instances = {
-    runwright = "JamesAtIntegratnIO/runwright";
-  } // builtins.listToAttrs (
-    map
-      (n: {
+  instances =
+    lib.optionalAttrs cfg.runwright {
+      runwright = "JamesAtIntegratnIO/runwright";
+    }
+    // builtins.listToAttrs (
+      map (n: {
         name = if n == 1 then "specmarshal" else "specmarshal-${toString n}";
         value = "IntegratnIO";
-      })
-      specmarshalInstanceNumbers
-  );
+      }) specmarshalInstanceNumbers
+    );
 
   # The registration token each instance consumes on first start. It expires
   # within the hour, but the module only needs it once: the credential it mints
@@ -126,7 +132,12 @@ let
   # with "No space left on device" while df -h still showed 20G free.
   tmpSweep = pkgs.writeShellScript "runner-tmp-sweep" ''
     set -u
-    export PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.findutils ]}
+    export PATH=${
+      lib.makeBinPath [
+        pkgs.coreutils
+        pkgs.findutils
+      ]
+    }
     echo "=== runner tmp sweep $(date -u +%FT%TZ)"
     df -h /tmp | tail -1
     for private in /tmp/systemd-private-*-github-runner-*/tmp; do
@@ -144,7 +155,14 @@ let
   # one landing-page row cover both hosts.
   runnerMetrics = pkgs.writeShellScript "runner-metrics" ''
     set -u
-    export PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.systemd pkgs.procps pkgs.gnugrep ]}
+    export PATH=${
+      lib.makeBinPath [
+        pkgs.coreutils
+        pkgs.systemd
+        pkgs.procps
+        pkgs.gnugrep
+      ]
+    }
     dir=/var/lib/node-exporter-textfile
     mkdir -p "$dir"
     tmp=$(mktemp "$dir/.github_runners.XXXXXX")
@@ -174,389 +192,462 @@ let
   runner = instance: repo: {
     name = instance;
     # recursiveUpdate, not //: all three parts set serviceOverrides.
-    value = lib.recursiveUpdate (lib.recursiveUpdate {
-      enable = true;
-      url = "https://github.com/${repo}";
-      name = "ghrunner-${instance}";
-      extraLabels = [ "nix" ] ++ lib.optional (builtins.elem instance gateInstances) "gate";
-      replace = true;
-      workDir = "${workRoot}/${instance}";
-      user = runnerUser;
-      group = runnerUser;
-      # What a job's steps reach for outside a dev shell. The first six are what
-      # the image jobs need. jq, perl (for shasum) and gh came with the jobs
-      # that moved here from the Mac, where Homebrew and the system supplied
-      # them: the workflows are written once and run on either host, so this
-      # host carries the tools rather than each workflow working around them.
-      extraPackages = with pkgs; [
-        docker
-        docker-buildx
-        nix
-        gnutar
-        gzip
-        curl
-        jq
-        perl
-        gh
-      ];
-      # One docker config per instance, so concurrent jobs don't share buildx
-      # state or registry logins. See the darwin module for the failure this
-      # avoids.
-      extraEnvironment = {
-        DOCKER_CONFIG = "/var/lib/github-runner/${instance}/.docker";
-      }
-      // lib.optionalAttrs (gateCpus ? ${instance}) { SPECMARSHAL_GATE_CPUS = gateCpuCount; }
-      # Go's build and module caches default to HOME, the work dir, which the
-      # module wipes before every job, so each core gate compiled the Go
-      # standard library and golangci-lint from nothing: ~330 s of its three
-      # slowest test files (278 s cold against 64 s warm when timed by hand,
-      # 2026-12-11; the caches come to ~1.1 GB). Under cacheRoot they outlive
-      # the job like npm's cache. Each gate instance has its own, so two gates
-      # never share one. -modcacherw leaves the module cache writable, so a
-      # plain rm -rf can clear it.
-      // lib.optionalAttrs (runnerApp != null && builtins.elem instance gateInstances) {
-        GOCACHE = "${cacheRoot}/${instance}/go-build";
-        GOMODCACHE = "${cacheRoot}/${instance}/go-mod";
-        GOFLAGS = "-modcacherw";
-        # The same for what each gate re-fetched before its tests: the Go
-        # toolchain actions/setup-go unpacks into the runner's tool cache
-        # (~20 s; the default is _work/_tool, wiped with the work dir), and
-        # XDG_CACHE_HOME, where nix keeps its flake evaluation cache and pip
-        # its downloads (HOME/.cache otherwise, wiped likewise).
-        RUNNER_TOOL_CACHE = "${cacheRoot}/${instance}/tool-cache";
-        AGENT_TOOLSDIRECTORY = "${cacheRoot}/${instance}/tool-cache";
-        XDG_CACHE_HOME = "${cacheRoot}/${instance}/xdg";
-      }
-      // lib.optionalAttrs (runnerApp != null) {
-        PLAYWRIGHT_BROWSERS_PATH = "${cacheRoot}/${instance}/ms-playwright";
-        npm_config_cache = "${cacheRoot}/${instance}/npm";
-      };
-      serviceOverrides.AllowedCPUs = gateCpus.${instance} or sharedCpus;
-      # The module's system-call filter refuses capset, and the kernel kills
-      # what calls it. Chromium's page processes call it to drop what they
-      # hold, so every page the gates' stories opened died at once ("Target
-      # crashed"; the kernel's audit line names syscall 126 from
-      # chrome-headless-shell). This is the module's filter with that one
-      # entry taken out. The service has no capabilities to raise
-      # (CapabilityBoundingSet is empty and NoNewPrivileges is set), so
-      # capset can only ever lower them.
-      serviceOverrides.SystemCallFilter = lib.mkForce [
-        "~@clock"
-        "~@cpu-emulation"
-        "~@module"
-        "~@mount"
-        "~@obsolete"
-        "~@raw-io"
-        "~@reboot"
-        "~setdomainname"
-        "~sethostname"
-      ];
-      # The gates run their stories in a network of their own (the core's
-      # scripts/private-network.mjs, `unshare -rn`): Chromium aborts every
-      # request in flight, localhost included, with ERR_NETWORK_CHANGED when
-      # an address comes or goes on the host, and the builds and sandbox
-      # tests here add and remove container interfaces all the time, so a
-      # story file failed to load and the run stalled
-      # (IntegratnIO/specmarshal#827). The module's RestrictNamespaces
-      # refuses the unshare, and the story run falls back to the host's
-      # network. This lets the gate instances make a user namespace and a
-      # network namespace and nothing else; the rest stay as the module
-      # sets them.
-      serviceOverrides.RestrictNamespaces =
-        if builtins.elem instance gateInstances then "user net" else true;
-    } (lib.optionalAttrs (builtins.elem instance gateInstances) {
-      # The gates' /tmp and /var/tmp are RAM, not the root disk. TMPDIR is
-      # unset, so `nix develop` makes its nix-shell.XXXXXX under /tmp and
-      # everything the gate writes to TMPDIR lands there. On the disk, which
-      # pitdroid shares with every VM on pve's SATA mirror, that write load
-      # stalls behind the image builds: the same six core test files took
-      # 81 s and 110 s with TMPDIR on disk and 57 s and 68 s with TMPDIR on
-      # tmpfs, run beside live jobs (2026-12-11). Moving the checkout and
-      # node_modules to RAM as well bought nothing more (70 s, 63 s), so only
-      # the temporary directories move.
-      #
-      # PrivateTmp is off because these mounts take its place: each is the
-      # service's own and is gone when the service stops, which an ephemeral
-      # runner does after every job, so runner-tmp-sweep has nothing to sweep
-      # here. A gate leaves about 1 GiB there; 8 GiB caps a runaway at a
-      # quarter of RAM per gate, and the pages count against the service's
-      # cgroup like any other memory it uses.
-      serviceOverrides.PrivateTmp = lib.mkForce false;
-      serviceOverrides.TemporaryFileSystem = [
-        "/tmp:size=8G,mode=1777,nosuid,nodev"
-        "/var/tmp:size=2G,mode=1777,nosuid,nodev"
-      ];
-    })) (
-      if runnerApp == null then
-        { tokenFile = "${tokenDir}/${instance}"; }
-      else
-        {
-          ephemeral = true;
-          githubApp = {
-            inherit (runnerApp) id privateKeyFile;
-            # The account the App is installed on: the org for the specmarshal
-            # instances, the personal account for runwright.
-            login = builtins.head (lib.splitString "/" repo);
-          };
-          # The cache lives outside the work dir the module wipes, and outside
-          # the service's sandboxing, which makes everything read-only but
-          # the state, logs and work dirs.
-          serviceOverrides = {
-            ReadWritePaths = [ "${cacheRoot}/${instance}" ];
-            # The module restarts only on success, so one failed start left a
-            # runner dead for hours (2026-12-08: two start-pre timeouts and
-            # one "registration has been deleted" exit in 185 starts). Start-pre
-            # mints an App token, registers, and empties the last job's work
-            # dir, which can take more than the default 90 s on a busy disk.
-            # Retry every exit, 30 s apart: at most 120 App token mints an
-            # hour per runner, and the 10 s start limit is never reached.
-            Restart = lib.mkForce "always";
-            RestartSec = "30s";
-            TimeoutStartSec = "10min";
-          };
-        }
-    );
+    value =
+      lib.recursiveUpdate
+        (lib.recursiveUpdate
+          {
+            enable = true;
+            url = "https://github.com/${repo}";
+            name = "${cfg.namePrefix}${instance}";
+            extraLabels = [ "nix" ] ++ lib.optional (builtins.elem instance gateInstances) "gate";
+            replace = true;
+            workDir = "${workRoot}/${instance}";
+            user = runnerUser;
+            group = runnerUser;
+            # What a job's steps reach for outside a dev shell. The first six are what
+            # the image jobs need. jq, perl (for shasum) and gh came with the jobs
+            # that moved here from the Mac, where Homebrew and the system supplied
+            # them: the workflows are written once and run on either host, so this
+            # host carries the tools rather than each workflow working around them.
+            extraPackages = with pkgs; [
+              docker
+              docker-buildx
+              nix
+              gnutar
+              gzip
+              curl
+              jq
+              perl
+              gh
+            ];
+            # One docker config per instance, so concurrent jobs don't share buildx
+            # state or registry logins. See the darwin module for the failure this
+            # avoids.
+            extraEnvironment = {
+              DOCKER_CONFIG = "/var/lib/github-runner/${instance}/.docker";
+            }
+            // lib.optionalAttrs (gateCpus ? ${instance}) { SPECMARSHAL_GATE_CPUS = gateCpuCount; }
+            # Go's build and module caches default to HOME, the work dir, which the
+            # module wipes before every job, so each core gate compiled the Go
+            # standard library and golangci-lint from nothing: ~330 s of its three
+            # slowest test files (278 s cold against 64 s warm when timed by hand,
+            # 2026-12-11; the caches come to ~1.1 GB). Under cacheRoot they outlive
+            # the job like npm's cache. Each gate instance has its own, so two gates
+            # never share one. -modcacherw leaves the module cache writable, so a
+            # plain rm -rf can clear it.
+            // lib.optionalAttrs (runnerApp != null && builtins.elem instance gateInstances) {
+              GOCACHE = "${cacheRoot}/${instance}/go-build";
+              GOMODCACHE = "${cacheRoot}/${instance}/go-mod";
+              GOFLAGS = "-modcacherw";
+              # The same for what each gate re-fetched before its tests: the Go
+              # toolchain actions/setup-go unpacks into the runner's tool cache
+              # (~20 s; the default is _work/_tool, wiped with the work dir), and
+              # XDG_CACHE_HOME, where nix keeps its flake evaluation cache and pip
+              # its downloads (HOME/.cache otherwise, wiped likewise).
+              RUNNER_TOOL_CACHE = "${cacheRoot}/${instance}/tool-cache";
+              AGENT_TOOLSDIRECTORY = "${cacheRoot}/${instance}/tool-cache";
+              XDG_CACHE_HOME = "${cacheRoot}/${instance}/xdg";
+            }
+            // lib.optionalAttrs (runnerApp != null) {
+              PLAYWRIGHT_BROWSERS_PATH = "${cacheRoot}/${instance}/ms-playwright";
+              npm_config_cache = "${cacheRoot}/${instance}/npm";
+            };
+            serviceOverrides.AllowedCPUs = gateCpus.${instance} or sharedCpus;
+            # The module's system-call filter refuses capset, and the kernel kills
+            # what calls it. Chromium's page processes call it to drop what they
+            # hold, so every page the gates' stories opened died at once ("Target
+            # crashed"; the kernel's audit line names syscall 126 from
+            # chrome-headless-shell). This is the module's filter with that one
+            # entry taken out. The service has no capabilities to raise
+            # (CapabilityBoundingSet is empty and NoNewPrivileges is set), so
+            # capset can only ever lower them.
+            serviceOverrides.SystemCallFilter = lib.mkForce [
+              "~@clock"
+              "~@cpu-emulation"
+              "~@module"
+              "~@mount"
+              "~@obsolete"
+              "~@raw-io"
+              "~@reboot"
+              "~setdomainname"
+              "~sethostname"
+            ];
+            # The gates run their stories in a network of their own (the core's
+            # scripts/private-network.mjs, `unshare -rn`): Chromium aborts every
+            # request in flight, localhost included, with ERR_NETWORK_CHANGED when
+            # an address comes or goes on the host, and the builds and sandbox
+            # tests here add and remove container interfaces all the time, so a
+            # story file failed to load and the run stalled
+            # (IntegratnIO/specmarshal#827). The module's RestrictNamespaces
+            # refuses the unshare, and the story run falls back to the host's
+            # network. This lets the gate instances make a user namespace and a
+            # network namespace and nothing else; the rest stay as the module
+            # sets them.
+            serviceOverrides.RestrictNamespaces =
+              if builtins.elem instance gateInstances then "user net" else true;
+          }
+          (
+            lib.optionalAttrs (builtins.elem instance gateInstances) {
+              # The gates' /tmp and /var/tmp are RAM, not the root disk. TMPDIR is
+              # unset, so `nix develop` makes its nix-shell.XXXXXX under /tmp and
+              # everything the gate writes to TMPDIR lands there. On the disk, which
+              # pitdroid shares with every VM on pve's SATA mirror, that write load
+              # stalls behind the image builds: the same six core test files took
+              # 81 s and 110 s with TMPDIR on disk and 57 s and 68 s with TMPDIR on
+              # tmpfs, run beside live jobs (2026-12-11). Moving the checkout and
+              # node_modules to RAM as well bought nothing more (70 s, 63 s), so only
+              # the temporary directories move.
+              #
+              # PrivateTmp is off because these mounts take its place: each is the
+              # service's own and is gone when the service stops, which an ephemeral
+              # runner does after every job, so runner-tmp-sweep has nothing to sweep
+              # here. A gate leaves about 1 GiB there; 8 GiB caps a runaway at a
+              # quarter of RAM per gate, and the pages count against the service's
+              # cgroup like any other memory it uses.
+              serviceOverrides.PrivateTmp = lib.mkForce false;
+              serviceOverrides.TemporaryFileSystem = [
+                "/tmp:size=${cfg.gateTmpSize},mode=1777,nosuid,nodev"
+                "/var/tmp:size=2G,mode=1777,nosuid,nodev"
+              ];
+            }
+          )
+        )
+        (
+          if runnerApp == null then
+            { tokenFile = "${tokenDir}/${instance}"; }
+          else
+            {
+              ephemeral = true;
+              githubApp = {
+                inherit (runnerApp) id privateKeyFile;
+                # The account the App is installed on: the org for the specmarshal
+                # instances, the personal account for runwright.
+                login = builtins.head (lib.splitString "/" repo);
+              };
+              # The cache lives outside the work dir the module wipes, and outside
+              # the service's sandboxing, which makes everything read-only but
+              # the state, logs and work dirs.
+              serviceOverrides = {
+                ReadWritePaths = [ "${cacheRoot}/${instance}" ];
+                # The module restarts only on success, so one failed start left a
+                # runner dead for hours (2026-12-08: two start-pre timeouts and
+                # one "registration has been deleted" exit in 185 starts). Start-pre
+                # mints an App token, registers, and empties the last job's work
+                # dir, which can take more than the default 90 s on a busy disk.
+                # Retry every exit, 30 s apart: at most 120 App token mints an
+                # hour per runner, and the 10 s start limit is never reached.
+                Restart = lib.mkForce "always";
+                RestartSec = "30s";
+                TimeoutStartSec = "10min";
+              };
+            }
+        );
   };
 in
 {
-  # Actions that provision a toolchain — actions/setup-node above all — download
-  # a generic linux-x86_64 tarball and run it. Those binaries expect an
-  # interpreter at /lib64/ld-linux-x86-64.so.2, which NixOS does not have, so
-  # every such step dies with "Could not start dynamically linked executable".
-  # nix-ld supplies the interpreter and the libraries the tarballs link against,
-  # which keeps the workflows arch-agnostic: they run the same steps here as on
-  # the Mac rather than branching on which host took the job.
-  programs.nix-ld = {
-    enable = true;
-    libraries = with pkgs; [
-      stdenv.cc.cc.lib
-      zlib
-      openssl
-
-      # What the Chromium that Playwright downloads links against. The
-      # verification gates run their Storybook stories in it, and on this host
-      # it starts through nix-ld like any other generic binary; without these
-      # it dies on libglib-2.0.so.0 before it opens a page.
-      glib
-      nspr
-      nss
-      atk
-      at-spi2-atk
-      at-spi2-core
-      dbus
-      expat
-      cups
-      pango
-      cairo
-      libdrm
-      libgbm
-      libxkbcommon
-      alsa-lib
-      systemd
-      xorg.libX11
-      xorg.libXcomposite
-      xorg.libXdamage
-      xorg.libXext
-      xorg.libXfixes
-      xorg.libXrandr
-      xorg.libxcb
-    ];
+  options.integratn.githubRunners = with lib; {
+    namePrefix = mkOption {
+      type = types.str;
+      default = "ghrunner-";
+      description = ''
+        What each instance's registered name starts with. It has to differ
+        between hosts: an instance registers with replace = true, so a second
+        host using pitdroid's names would take over pitdroid's registrations.
+      '';
+    };
+    specmarshalInstanceNumbers = mkOption {
+      type = types.listOf types.int;
+      default = [
+        1
+        2
+        3
+        7
+        8
+      ];
+      description = "The IntegratnIO instances: 1 is `specmarshal`, n is `specmarshal-n`.";
+    };
+    runwright = mkOption {
+      type = types.bool;
+      default = true;
+      description = "Whether this host runs an instance for JamesAtIntegratnIO/runwright.";
+    };
+    gateCpus = mkOption {
+      type = types.attrsOf types.str;
+      default = {
+        "specmarshal-7" = "0-3";
+        "specmarshal-8" = "4-7";
+      };
+      description = "The instances that carry the `gate` label, each with its own cores.";
+    };
+    gateCpuCount = mkOption {
+      type = types.str;
+      default = "4";
+      description = "SPECMARSHAL_GATE_CPUS: how many cores each gateCpus entry holds.";
+    };
+    sharedCpus = mkOption {
+      type = types.str;
+      default = "8-11";
+      description = "The cores every other instance, dockerd and the containers share.";
+    };
+    gateTmpSize = mkOption {
+      type = types.str;
+      default = "8G";
+      description = "The size cap of each gate instance's RAM /tmp.";
+    };
+    dockerFilesystem = mkOption {
+      type = types.str;
+      default = "/";
+      description = ''
+        Where docker-prune-on-pressure measures free space: the filesystem
+        that holds /var/lib/docker.
+      '';
+    };
   };
 
-  # The module's default prune is a weekly `docker system prune -f`, which
-  # removes only dangling images and leaves every per-commit tag CI loads and
-  # all the build cache that is not dangling: 773 images and 48 GB of cache on
-  # 2026-10-07, 66 GB of a 125 GB disk. Daily, and everything unused for a day.
-  #
-  # It was three days, the window the Mac's prune keeps (modules/darwin/
-  # docker.nix). On 2026-10-08 a day of deliveries built image sets for six
-  # pull requests and their re-runs, 35 GB of images all younger than the
-  # window, and the gates started failing on a sandbox with 4 GiB free while
-  # the midnight prune had kept every one of them. A per-commit image is used
-  # by the run that built it and never again, so a day is already generous.
-  virtualisation.docker = {
-    enable = true;
-    # New containers go under the slice below rather than straight under
-    # system.slice. Running ones keep their cgroup until they restart, which a
-    # rebuild that changes this file does (live-restore is off).
-    daemon.settings.cgroup-parent = "${dockerSlice}.slice";
-    # BuildKit collects its own cache as it goes, between the daily prune and
-    # the prune on pressure: it keeps at most 40 GB, starts collecting when the
-    # disk has less than 20 GB free, and never collects below 10 GB, so a busy
-    # afternoon of image builds no longer waits for a timer to notice. Docker
-    # 29 (moby 29.9.1 here) reads these names; `dockerd --validate` does not
-    # check keys below the top level, so they were checked against the binary.
-    daemon.settings.builder.gc = {
-      enabled = true;
-      defaultReservedSpace = "10GB";
-      defaultMaxUsedSpace = "40GB";
-      defaultMinFreeSpace = "20GB";
-    };
-    autoPrune = {
+  config = {
+    # Actions that provision a toolchain — actions/setup-node above all — download
+    # a generic linux-x86_64 tarball and run it. Those binaries expect an
+    # interpreter at /lib64/ld-linux-x86-64.so.2, which NixOS does not have, so
+    # every such step dies with "Could not start dynamically linked executable".
+    # nix-ld supplies the interpreter and the libraries the tarballs link against,
+    # which keeps the workflows arch-agnostic: they run the same steps here as on
+    # the Mac rather than branching on which host took the job.
+    programs.nix-ld = {
       enable = true;
-      dates = "daily";
-      flags = [
-        "--all"
-        "--filter"
-        "until=24h"
+      libraries = with pkgs; [
+        stdenv.cc.cc.lib
+        zlib
+        openssl
+
+        # What the Chromium that Playwright downloads links against. The
+        # verification gates run their Storybook stories in it, and on this host
+        # it starts through nix-ld like any other generic binary; without these
+        # it dies on libglib-2.0.so.0 before it opens a page.
+        glib
+        nspr
+        nss
+        atk
+        at-spi2-atk
+        at-spi2-core
+        dbus
+        expat
+        cups
+        pango
+        cairo
+        libdrm
+        libgbm
+        libxkbcommon
+        alsa-lib
+        systemd
+        xorg.libX11
+        xorg.libXcomposite
+        xorg.libXdamage
+        xorg.libXext
+        xorg.libXfixes
+        xorg.libXrandr
+        xorg.libxcb
       ];
     };
-  };
 
-  # dockerd and its containers stay off the gates' cores (see gateCpus).
-  systemd.services.docker.serviceConfig.AllowedCPUs = sharedCpus;
-  systemd.slices.${dockerSlice} = {
-    description = "Docker containers, held off the gate runners' cores";
-    sliceConfig.AllowedCPUs = sharedCpus;
-  };
+    # The module's default prune is a weekly `docker system prune -f`, which
+    # removes only dangling images and leaves every per-commit tag CI loads and
+    # all the build cache that is not dangling: 773 images and 48 GB of cache on
+    # 2026-10-07, 66 GB of a 125 GB disk. Daily, and everything unused for a day.
+    #
+    # It was three days, the window the Mac's prune keeps (modules/darwin/
+    # docker.nix). On 2026-10-08 a day of deliveries built image sets for six
+    # pull requests and their re-runs, 35 GB of images all younger than the
+    # window, and the gates started failing on a sandbox with 4 GiB free while
+    # the midnight prune had kept every one of them. A per-commit image is used
+    # by the run that built it and never again, so a day is already generous.
+    virtualisation.docker = {
+      enable = true;
+      # New containers go under the slice below rather than straight under
+      # system.slice. Running ones keep their cgroup until they restart, which a
+      # rebuild that changes this file does (live-restore is off).
+      daemon.settings.cgroup-parent = "${dockerSlice}.slice";
+      # BuildKit collects its own cache as it goes, between the daily prune and
+      # the prune on pressure: it keeps at most 40 GB, starts collecting when the
+      # disk has less than 20 GB free, and never collects below 10 GB, so a busy
+      # afternoon of image builds no longer waits for a timer to notice. Docker
+      # 29 (moby 29.9.1 here) reads these names; `dockerd --validate` does not
+      # check keys below the top level, so they were checked against the binary.
+      daemon.settings.builder.gc = {
+        enabled = true;
+        defaultReservedSpace = "10GB";
+        defaultMaxUsedSpace = "40GB";
+        defaultMinFreeSpace = "20GB";
+      };
+      autoPrune = {
+        enable = true;
+        dates = "daily";
+        flags = [
+          "--all"
+          "--filter"
+          "until=24h"
+        ];
+      };
+    };
 
-  # A day of cache from the runners is still most of the disk, so the cache is
-  # also held to a size. --reserved-space is docker 29's name for the old
-  # --keep-storage.
-  systemd.services.docker-prune.serviceConfig.ExecStartPost =
-    "${pkgs.docker}/bin/docker builder prune -f --reserved-space 10GB";
+    # dockerd and its containers stay off the gates' cores (see gateCpus).
+    systemd.services.docker.serviceConfig.AllowedCPUs = sharedCpus;
+    systemd.slices.${dockerSlice} = {
+      description = "Docker containers, held off the gate runners' cores";
+      sliceConfig.AllowedCPUs = sharedCpus;
+    };
 
-  # And a prune on pressure, because a calendar cannot see a busy day coming:
-  # every fifteen minutes, when the root filesystem has less than the floor
-  # free, Docker gives disk back in steps, checking again after each. The floor
-  # is 20 GiB: a sandbox refuses to start an iteration with less than 4 GiB
-  # free at /home/agent, and a wave of five image builds writes more than ten
-  # between two ticks.
-  #
-  # It never deletes a fresh image. It used to run `system prune --all`, which
-  # takes every image no container is running, and on 2026-12-08 that deleted
-  # the run-<id> images a Pro Version run had built a minute before and was
-  # about to test, failing two legs.
-  #
-  # It prunes only between jobs, and only dangling images. On 2026-12-09 it
-  # fired in the middle of two sandbox image builds (23:21Z and 02:06Z) and
-  # broke both: the build cache it took held the builds' leases and
-  # snapshots ("lease does not exist", "parent snapshot ... does not exist"),
-  # and `image prune -a --filter until=6h` deleted a tag the job had just
-  # built, because `until` reads an image's Created time and an image built
-  # from cache keeps the old one. So it skips any tick on which a runner job
-  # or an image build is in flight (the next quiet tick prunes), and it takes
-  # dangling images only; the daily prune takes the rest.
-  #
-  # Skipping every busy tick was its own outage. On 2026-12-17 core and Pro
-  # gates ran back to back, so no tick was quiet: the disk ran out mid-job at
-  # 06:22Z and 06:56Z, the runners died writing their own logs ("No space left
-  # on device", Runner.Worker core dumps), and docker held 113G of untagged
-  # images and 34G of build cache that no job was using. So a busy tick now
-  # takes what cannot belong to a job in flight: dangling images (a build
-  # tags what it makes, and a running container's image is never dangling)
-  # and build cache no build has used for two hours (a build in flight is
-  # using its records now, so `until` leaves its leases alone). The full
-  # builder prune and container prune still wait for a quiet tick.
-  systemd.services.docker-prune-on-pressure = {
-    description = "Give Docker's disk back in steps when the disk runs low";
-    after = [ "docker.service" ];
-    requires = [ "docker.service" ];
-    path = [ pkgs.docker pkgs.coreutils pkgs.gnugrep ];
-    serviceConfig.Type = "oneshot";
-    script = ''
-      floor=$((20 * 1024 * 1024))
-      avail() { df --output=avail -k / | tail -1; }
-      enough() {
+    # A day of cache from the runners is still most of the disk, so the cache is
+    # also held to a size. --reserved-space is docker 29's name for the old
+    # --keep-storage.
+    systemd.services.docker-prune.serviceConfig.ExecStartPost =
+      "${pkgs.docker}/bin/docker builder prune -f --reserved-space 10GB";
+
+    # And a prune on pressure, because a calendar cannot see a busy day coming:
+    # every fifteen minutes, when the root filesystem has less than the floor
+    # free, Docker gives disk back in steps, checking again after each. The floor
+    # is 20 GiB: a sandbox refuses to start an iteration with less than 4 GiB
+    # free at /home/agent, and a wave of five image builds writes more than ten
+    # between two ticks.
+    #
+    # It never deletes a fresh image. It used to run `system prune --all`, which
+    # takes every image no container is running, and on 2026-12-08 that deleted
+    # the run-<id> images a Pro Version run had built a minute before and was
+    # about to test, failing two legs.
+    #
+    # It prunes only between jobs, and only dangling images. On 2026-12-09 it
+    # fired in the middle of two sandbox image builds (23:21Z and 02:06Z) and
+    # broke both: the build cache it took held the builds' leases and
+    # snapshots ("lease does not exist", "parent snapshot ... does not exist"),
+    # and `image prune -a --filter until=6h` deleted a tag the job had just
+    # built, because `until` reads an image's Created time and an image built
+    # from cache keeps the old one. So it skips any tick on which a runner job
+    # or an image build is in flight (the next quiet tick prunes), and it takes
+    # dangling images only; the daily prune takes the rest.
+    #
+    # Skipping every busy tick was its own outage. On 2026-12-17 core and Pro
+    # gates ran back to back, so no tick was quiet: the disk ran out mid-job at
+    # 06:22Z and 06:56Z, the runners died writing their own logs ("No space left
+    # on device", Runner.Worker core dumps), and docker held 113G of untagged
+    # images and 34G of build cache that no job was using. So a busy tick now
+    # takes what cannot belong to a job in flight: dangling images (a build
+    # tags what it makes, and a running container's image is never dangling)
+    # and build cache no build has used for two hours (a build in flight is
+    # using its records now, so `until` leaves its leases alone). The full
+    # builder prune and container prune still wait for a quiet tick.
+    systemd.services.docker-prune-on-pressure = {
+      description = "Give Docker's disk back in steps when the disk runs low";
+      after = [ "docker.service" ];
+      requires = [ "docker.service" ];
+      path = [
+        pkgs.docker
+        pkgs.coreutils
+        pkgs.gnugrep
+      ];
+      serviceConfig.Type = "oneshot";
+      script = ''
+        floor=$((20 * 1024 * 1024))
+        avail() { df --output=avail -k ${cfg.dockerFilesystem} | tail -1; }
+        enough() {
+          if [ "$(avail)" -ge "$floor" ]; then
+            echo "root has $(($(avail) / 1024)) MiB free after $1"
+            exit 0
+          fi
+        }
+        # A job in flight: a runner's worker, or an image build. Read from /proc,
+        # so it needs nothing but coreutils and grep. buildkitd itself runs all
+        # the time in the buildx builders' containers, so it is not a sign.
+        # grep -q stops reading at the first match, so the loop's later writes
+        # hit a closed pipe; those "write error" lines were noise in the journal.
+        busy() {
+          for cmdline in /proc/[0-9]*/cmdline; do
+            tr '\0' ' ' 2>/dev/null < "$cmdline"
+            echo
+          done 2>/dev/null | grep -qE 'Runner\.Worker|docker(-buildx)? (buildx )?build |buildx build '
+        }
         if [ "$(avail)" -ge "$floor" ]; then
-          echo "root has $(($(avail) / 1024)) MiB free after $1"
           exit 0
         fi
-      }
-      # A job in flight: a runner's worker, or an image build. Read from /proc,
-      # so it needs nothing but coreutils and grep. buildkitd itself runs all
-      # the time in the buildx builders' containers, so it is not a sign.
-      # grep -q stops reading at the first match, so the loop's later writes
-      # hit a closed pipe; those "write error" lines were noise in the journal.
-      busy() {
-        for cmdline in /proc/[0-9]*/cmdline; do
-          tr '\0' ' ' 2>/dev/null < "$cmdline"
-          echo
-        done 2>/dev/null | grep -qE 'Runner\.Worker|docker(-buildx)? (buildx )?build |buildx build '
-      }
-      if [ "$(avail)" -ge "$floor" ]; then
-        exit 0
-      fi
-      if busy; then
-        echo "root has $(($(avail) / 1024)) MiB free, under the $((floor / 1024)) MiB floor; job in flight, so only what no job holds"
+        if busy; then
+          echo "root has $(($(avail) / 1024)) MiB free, under the $((floor / 1024)) MiB floor; job in flight, so only what no job holds"
+          docker image prune -f --filter dangling=true
+          enough "dangling images"
+          docker builder prune -f --filter until=2h
+          enough "build cache idle for two hours"
+          echo "root still has only $(($(avail) / 1024)) MiB free; the rest waits for a quiet tick"
+          exit 0
+        fi
+        echo "root has $(($(avail) / 1024)) MiB free, under the $((floor / 1024)) MiB floor; pruning"
+        docker builder prune -af
+        enough "the build cache"
+        docker container prune -f
         docker image prune -f --filter dangling=true
         enough "dangling images"
-        docker builder prune -f --filter until=2h
-        enough "build cache idle for two hours"
-        echo "root still has only $(($(avail) / 1024)) MiB free; the rest waits for a quiet tick"
-        exit 0
-      fi
-      echo "root has $(($(avail) / 1024)) MiB free, under the $((floor / 1024)) MiB floor; pruning"
-      docker builder prune -af
-      enough "the build cache"
-      docker container prune -f
-      docker image prune -f --filter dangling=true
-      enough "dangling images"
-      echo "root still has only $(($(avail) / 1024)) MiB free; tagged images wait for the daily prune"
-    '';
-  };
-  systemd.timers.docker-prune-on-pressure = {
-    wantedBy = [ "timers.target" ];
-    timerConfig = {
-      OnBootSec = "5min";
-      OnUnitActiveSec = "15min";
+        echo "root still has only $(($(avail) / 1024)) MiB free; tagged images wait for the daily prune"
+      '';
     };
-  };
-
-  systemd.services.runner-metrics = {
-    description = "Write the runner instances' state for node_exporter";
-    serviceConfig = {
-      Type = "oneshot";
-      ExecStart = runnerMetrics;
+    systemd.timers.docker-prune-on-pressure = {
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnBootSec = "5min";
+        OnUnitActiveSec = "15min";
+      };
     };
-  };
-  systemd.timers.runner-metrics = {
-    wantedBy = [ "timers.target" ];
-    timerConfig = {
-      OnBootSec = "1min";
-      OnUnitActiveSec = "1min";
+
+    systemd.services.runner-metrics = {
+      description = "Write the runner instances' state for node_exporter";
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = runnerMetrics;
+      };
     };
-  };
-
-  systemd.services.runner-tmp-sweep = {
-    description = "Remove what finished jobs left in the runners' private /tmp";
-    serviceConfig = {
-      Type = "oneshot";
-      ExecStart = tmpSweep;
+    systemd.timers.runner-metrics = {
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnBootSec = "1min";
+        OnUnitActiveSec = "1min";
+      };
     };
-  };
-  systemd.timers.runner-tmp-sweep = {
-    wantedBy = [ "timers.target" ];
-    timerConfig = {
-      # Every quarter hour: a sweep of two hours' leavings takes minutes, and a
-      # oneshot is not started again while one is still running.
-      OnCalendar = "*:0/15";
-      Persistent = true;
+
+    systemd.services.runner-tmp-sweep = {
+      description = "Remove what finished jobs left in the runners' private /tmp";
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = tmpSweep;
+      };
     };
-  };
+    systemd.timers.runner-tmp-sweep = {
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        # Every quarter hour: a sweep of two hours' leavings takes minutes, and a
+        # oneshot is not started again while one is still running.
+        OnCalendar = "*:0/15";
+        Persistent = true;
+      };
+    };
 
-  users.groups.${runnerUser} = { };
-  users.users.${runnerUser} = {
-    isSystemUser = true;
-    group = runnerUser;
-    extraGroups = [ "docker" ];
-    description = "GitHub Actions self-hosted runner";
-  };
+    users.groups.${runnerUser} = { };
+    users.users.${runnerUser} = {
+      isSystemUser = true;
+      group = runnerUser;
+      extraGroups = [ "docker" ];
+      description = "GitHub Actions self-hosted runner";
+    };
 
-  nix.settings.trusted-users = [ runnerUser ];
+    nix.settings.trusted-users = [ runnerUser ];
 
-  systemd.tmpfiles.rules = [
-    "d ${tokenDir} 0700 root root -"
-  ]
-  ++ map (instance: "d ${workRoot}/${instance} 0750 ${runnerUser} ${runnerUser} -") (
-    builtins.attrNames instances
-  )
-  ++ lib.optionals (runnerApp != null) (
-    [ "d ${builtins.dirOf runnerApp.privateKeyFile} 0700 root root -" ]
-    ++ map (instance: "d ${cacheRoot}/${instance} 0750 ${runnerUser} ${runnerUser} -") (
+    systemd.tmpfiles.rules = [
+      "d ${tokenDir} 0700 root root -"
+    ]
+    ++ map (instance: "d ${workRoot}/${instance} 0750 ${runnerUser} ${runnerUser} -") (
       builtins.attrNames instances
     )
-  );
+    ++ lib.optionals (runnerApp != null) (
+      [ "d ${builtins.dirOf runnerApp.privateKeyFile} 0700 root root -" ]
+      ++ map (instance: "d ${cacheRoot}/${instance} 0750 ${runnerUser} ${runnerUser} -") (
+        builtins.attrNames instances
+      )
+    );
 
-  services.github-runners = lib.mapAttrs' runner instances;
+    services.github-runners = lib.mapAttrs' runner instances;
+  };
 }
