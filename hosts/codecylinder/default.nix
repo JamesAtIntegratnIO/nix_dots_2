@@ -24,12 +24,14 @@
 let
   sshKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIESq1wdY7diOloASvawJgjjThP6kzDWC/J3NIzZu5QVe james@integratn.io";
 
-  # 10.0.1.140 is the admin address and stays first. At cutover 10.0.1.139,
-  # the address connect.integratn.tech resolves to and the cluster's
-  # external-secrets egress policy allows (10.0.1.139/32), moves here from
-  # VM 104 by adding it to this list, so nothing on the cluster changes.
+  # 10.0.1.140 is the admin address and stays first. 10.0.1.139 is the
+  # address connect.integratn.tech resolves to and the cluster's
+  # external-secrets egress policy allows (10.0.1.139/32). It moved here from
+  # VM 104 at the cutover on 2026-12-19 (VM 104 stopped, onboot 0), so
+  # nothing on the cluster changed.
   addresses = [
     "10.0.1.140"
+    "10.0.1.139"
   ];
 
   # What ubuntu-test advertises today; every route is already approved in
