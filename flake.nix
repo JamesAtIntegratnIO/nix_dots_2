@@ -99,6 +99,14 @@
         modules = [ ./hosts/datacron ];
       };
 
+      # 1Password Connect (connect.integratn.tech) and the tailnet's subnet
+      # router: a NixOS LXC on Proxmox, replacing the hand-built VM 104.
+      nixosConfigurations.codecylinder = nixpkgs.lib.nixosSystem {
+        inherit system;
+        specialArgs = { inherit inputs; };
+        modules = [ ./hosts/codecylinder ];
+      };
+
       # PocketTerm35 handheld (Raspberry Pi 5). Uses the raspberrypi flake's
       # system builder so the vendor kernel/firmware overlays are in scope; it
       # pins aarch64-linux and its own nixpkgs internally.
