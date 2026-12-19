@@ -15,6 +15,22 @@ Everything the cluster reads from 1Password goes through this box, so build
 it beside the old VM, check it, then move the address. Steps 1 to 5 change
 nothing live.
 
+## What actually happened (2026-12-19)
+
+- CT 105 created from the tarball and started beside VM 104 at 10.0.1.140.
+- VM 104's guest agent had stopped answering after an Ansible run, so step 4
+  ran from James's WSL on GameRig instead of holocron: credentials copied
+  `ssh boboysdadda@10.0.1.139 cat … | ssh root@10.0.1.140 install …`, the
+  Cloudflare token from `op.exe document get`. GameRig's key was added by hand
+  to /root/.ssh/authorized_keys on the container (not in Nix).
+- Tailscale was logged in with an interactive login link, not an auth key;
+  the four routes were approved and codecylinder became primary for all of
+  them while ubuntu-test was still up.
+- Cutover: `qm set 104 --onboot 0; qm shutdown 104`, then
+  `ip addr add 10.0.1.139/9 dev eth0` on the container, then this commit made
+  it declarative. ESO recovered on a force-sync: 59 + 6 ExternalSecrets and
+  both PushSecrets synced, 79 Argo apps Healthy.
+
 ## 0. Secrets in 1Password
 
 The old host's `secrets.env` (TAILSCALE_KEY, CLOUDFLARE_API_TOKEN) lives in
