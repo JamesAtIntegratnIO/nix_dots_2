@@ -225,6 +225,19 @@ let
             # avoids.
             extraEnvironment = {
               DOCKER_CONFIG = "/var/lib/github-runner/${instance}/.docker";
+              # A stalled transfer from github.com gives up after 30 s below 1 KB/s, so
+              # actions/checkout's own retries (and Specmarshal's next attempt) take
+              # over. Since 2026-12-18 github.com's front end has been stalling some
+              # connections from the house (TCP connects, TLS or the transfer never
+              # finishes, while api/codeload/objects stay clean); without a speed
+              # floor git waits for the OS timeout and the job fails ("Recv failure:
+              # Operation timed out", "SSL connection timeout"). Set through
+              # GIT_CONFIG_* so it reaches every git a job runs without a gitconfig.
+              GIT_CONFIG_COUNT = "2";
+              GIT_CONFIG_KEY_0 = "http.lowSpeedLimit";
+              GIT_CONFIG_VALUE_0 = "1000";
+              GIT_CONFIG_KEY_1 = "http.lowSpeedTime";
+              GIT_CONFIG_VALUE_1 = "30";
             }
             // lib.optionalAttrs (gateCpus ? ${instance}) { SPECMARSHAL_GATE_CPUS = gateCpuCount; }
             # Go's build and module caches default to HOME, the work dir, which the
