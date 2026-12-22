@@ -66,6 +66,16 @@ let
   # added through the API would be gone after one job: it has to be here.
   labelsFor = instance: if instance == "specmarshal" then "nix,gate" else "nix";
 
+  # How many cores a Specmarshal gate on this Mac sizes its test workers to
+  # (gate-budget.ts reads SPECMARSHAL_GATE_CPUS). Without it the gate takes
+  # every core Node reports, all 16, while the specs in colima's 12-CPU VM
+  # want the same cores: on 2026-12-21 the two together held 14-15 of 16
+  # cores busy for six hours, load peaked at 114, and four core gates were cut
+  # at 45 minutes. pitdroid's gate runners get 4 each (modules/nixos); this
+  # host gets 6 because it runs one gate at a time. Every specmarshal instance
+  # carries it, so a gate that lands on an unlabelled instance is capped too.
+  gateCpus = 6;
+
   ephemeralRunner = instance:
     let
       dir = "${runnerHome}/actions-runner/${instance}";
@@ -186,7 +196,8 @@ let
         }
         # The instance's own temporary directory, emptied before every job,
         # rather than the account's /var/folders one all instances share.
-        // lib.optionalAttrs (runnerApp != null) { TMPDIR = "${dir}/${tmpDir}"; };
+        // lib.optionalAttrs (runnerApp != null) { TMPDIR = "${dir}/${tmpDir}"; }
+        // lib.optionalAttrs (instance != "runwright") { SPECMARSHAL_GATE_CPUS = toString gateCpus; };
       };
     };
   # github_runner_up (the instance's daemon is running) and github_runner_busy

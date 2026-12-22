@@ -16,6 +16,7 @@ in
     ./github-runner.nix
     ./host-metrics.nix
     ./tmp-sweep.nix
+    ./fseventsd-restart.nix
     ./linux-builder.nix
   ];
 
