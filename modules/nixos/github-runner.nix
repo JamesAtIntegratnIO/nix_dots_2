@@ -252,18 +252,26 @@ let
               GOCACHE = "${cacheRoot}/${instance}/go-build";
               GOMODCACHE = "${cacheRoot}/${instance}/go-mod";
               GOFLAGS = "-modcacherw";
-              # The same for what each gate re-fetched before its tests: the Go
-              # toolchain actions/setup-go unpacks into the runner's tool cache
-              # (~20 s; the default is _work/_tool, wiped with the work dir), and
-              # XDG_CACHE_HOME, where nix keeps its flake evaluation cache and pip
-              # its downloads (HOME/.cache otherwise, wiped likewise).
-              RUNNER_TOOL_CACHE = "${cacheRoot}/${instance}/tool-cache";
-              AGENT_TOOLSDIRECTORY = "${cacheRoot}/${instance}/tool-cache";
+              # The same for XDG_CACHE_HOME, where nix keeps its flake evaluation
+              # cache and pip its downloads (HOME/.cache otherwise, wiped likewise).
               XDG_CACHE_HOME = "${cacheRoot}/${instance}/xdg";
             }
             // lib.optionalAttrs (runnerApp != null) {
               PLAYWRIGHT_BROWSERS_PATH = "${cacheRoot}/${instance}/ms-playwright";
               npm_config_cache = "${cacheRoot}/${instance}/npm";
+              # The runner's tool cache, where actions/setup-node and setup-go
+              # unpack their toolchains. Its default is _work/_tool, wiped with
+              # the work dir, so every job fetched them again: the Go toolchain
+              # cost a gate ~20 s, and Node's tarball comes from GitHub's
+              # release-asset CDN, where since about 2026-12-19 roughly one
+              # connection in six from the house trickles at ~15 KB/s and
+              # setup-node, with no speed floor, waits it out (gonkdroid's
+              # specmarshal-3 sat 978 s on 2026-12-19 and 894 s on 2026-12-21).
+              # Gate instances only until 2026-12-22; every instance fetches
+              # Node, so every instance keeps it. One Node per major the
+              # workflows name and one Go per go.mod pin, ~200 MB and ~250 MB.
+              RUNNER_TOOL_CACHE = "${cacheRoot}/${instance}/tool-cache";
+              AGENT_TOOLSDIRECTORY = "${cacheRoot}/${instance}/tool-cache";
             };
             serviceOverrides.AllowedCPUs = gateCpus.${instance} or sharedCpus;
             # The module's system-call filter refuses capset, and the kernel kills

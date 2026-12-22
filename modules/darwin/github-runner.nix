@@ -13,6 +13,21 @@ let
   workDir = "_work.noindex";
   tmpDir = "_tmp.noindex";
 
+  # The instance's tool cache (RUNNER_TOOL_CACHE), beside the work dir rather
+  # than in it. Its default is ${workDir}/_tool, which the wrapper empties
+  # before every job, so every job that ran actions/setup-node fetched Node's
+  # 53 MB tarball from GitHub's release-asset CDN again. Since about 2026-12-19
+  # roughly one connection in six to that CDN from the house trickles at
+  # ~15 KB/s (reproduced from here and from pitdroid; nodejs.org stays fast),
+  # and setup-node has no speed floor, so the step sat for up to 25 minutes
+  # and the v0.2.0 Version run stalled twice on 2026-12-22. Kept, an instance
+  # fetches each version once. One per instance, so two jobs never extract into
+  # the same directory at once. It holds one Node per major the workflows ask
+  # for (`node-version: '24'` resolves to the cached 24.x without asking the
+  # network) and one Go per go.mod pin, ~200 MB and ~250 MB. `.noindex` for
+  # the same reason as the work dir: an extraction is ~16k files.
+  toolDir = "_tool.noindex";
+
   # Each registered runner instance, as a directory under
   # ${runnerHome}/actions-runner. A runner's scope is fixed when it is
   # registered and no workflow can widen it. The specmarshal instances are
@@ -96,11 +111,12 @@ let
       # .runner_migrated and .credentials_migrated copies, and config.sh
       # counts either one as "already configured".
       # _work and _tmp are what the instances used before ${workDir} and
-      # ${tmpDir}; removing them is a no-op once they are gone.
+      # ${tmpDir}; removing them is a no-op once they are gone. ${toolDir}
+      # stays: it is the tool cache jobs share across runs.
       find ${workDir} -mindepth 1 -delete 2>/dev/null || true
       rm -rf .docker ${tmpDir} _work _tmp .runner .credentials .credentials_rsaparams \
         .runner_migrated .credentials_migrated
-      mkdir -p ${workDir} .docker ${tmpDir}
+      mkdir -p ${workDir} .docker ${tmpDir} ${toolDir}
 
       b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
       now=$(date +%s)
@@ -196,7 +212,11 @@ let
         }
         # The instance's own temporary directory, emptied before every job,
         # rather than the account's /var/folders one all instances share.
-        // lib.optionalAttrs (runnerApp != null) { TMPDIR = "${dir}/${tmpDir}"; }
+        // lib.optionalAttrs (runnerApp != null) {
+          TMPDIR = "${dir}/${tmpDir}";
+          RUNNER_TOOL_CACHE = "${dir}/${toolDir}";
+          AGENT_TOOLSDIRECTORY = "${dir}/${toolDir}";
+        }
         // lib.optionalAttrs (instance != "runwright") { SPECMARSHAL_GATE_CPUS = toString gateCpus; };
       };
     };
