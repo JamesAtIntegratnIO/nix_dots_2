@@ -168,6 +168,26 @@
         "type": "github"
       }
     },
+    "idrac6-console": {
+      "inputs": {
+        "nixpkgs": [
+          "darwin-nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1797623352,
+        "narHash": "sha256-DzIw19zy+kKqQSKd1/pcc9QKm1eMN5iJLyOX76+AaIg=",
+        "ref": "refs/heads/main",
+        "rev": "6eea77998ac60f858e55045890461bc56dff666d",
+        "revCount": 1,
+        "type": "git",
+        "url": "ssh://git@github.com/JamesAtIntegratnIO/idrac6-console"
+      },
+      "original": {
+        "type": "git",
+        "url": "ssh://git@github.com/JamesAtIntegratnIO/idrac6-console"
+      }
+    },
     "nix-darwin": {
       "inputs": {
         "nixpkgs": [
@@ -455,6 +475,7 @@
         "disko": "disko",
         "hermes-agent": "hermes-agent",
         "home-manager": "home-manager",
+        "idrac6-console": "idrac6-console",
         "nix-darwin": "nix-darwin",
         "nixos-hardware": "nixos-hardware",
         "nixos-raspberrypi": "nixos-raspberrypi",

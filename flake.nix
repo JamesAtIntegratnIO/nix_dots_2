@@ -30,6 +30,13 @@
     openspec.url = "github:Fission-AI/OpenSpec";
     hermes-agent.url = "github:NousResearch/hermes-agent/v2026.6.19";
 
+    # Opens Dell iDRAC6 Java virtual consoles (viewer.jnlp) on the Mac.
+    # Private repo, so fetched over SSH with the user's GitHub key.
+    idrac6-console = {
+      url = "git+ssh://git@github.com/JamesAtIntegratnIO/idrac6-console";
+      inputs.nixpkgs.follows = "darwin-nixpkgs";
+    };
+
     claude-desktop = {
       url = "github:aaddrick/claude-desktop-debian";
       flake = false;

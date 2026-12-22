@@ -64,5 +64,7 @@ lib.mkMerge [
   remoteDevModule
   taildropModule
   dockerModule
+  # Dell iDRAC6 virtual console launcher (github.com/JamesAtIntegratnIO/idrac6-console).
+  { home.packages = [ inputs.idrac6-console.packages.${pkgs.stdenv.hostPlatform.system}.default ]; }
   cyberdeckModule
 ]
