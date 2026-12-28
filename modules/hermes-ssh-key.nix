@@ -1,7 +1,8 @@
 # Hermes Agent's own SSH key (James, 2026-12-28: "add all of my servers as ssh
 # hosts to hermes"). The private half is the 1Password item `hermes-ssh`
-# (vault homelab) and only ever sits in Hermes's terminal sandbox pod on
-# the-cluster (gitops_homelab_2_0, hermes/hermes-sandbox.yaml).
+# (vault homelab) and only ever sits in the ssh-mcp pod on
+# the-cluster (gitops_homelab_2_0, mcp-system/ssh-mcp.yaml), which Hermes
+# calls through a read tool (unattended) and a run tool (James approves).
 #
 # `from=` limits it to the cluster's node network: a pod's traffic to the LAN
 # leaves from its node's IP in 10.0.4.0/24, so the key is useless anywhere
