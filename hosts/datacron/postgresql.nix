@@ -44,6 +44,7 @@ let
     scanopy = { };
     sonarr = { };
     specmarshal = { };
+    terrakube = { };
     terraform.createdb = true;
     umami = { };
   };
@@ -87,6 +88,9 @@ let
     umami = "umami";
     # added after the cutover
     mealie = "mealie";
+    # Terrakube (gitops_homelab_2_0 addon terrakube). Password from the
+    # 1Password item generated-terrakube-db, set with ALTER ROLE by hand.
+    terrakube = "terrakube";
   };
 
   sslDir = "/var/lib/postgresql/ssl";
