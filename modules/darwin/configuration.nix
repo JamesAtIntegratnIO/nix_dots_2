@@ -33,6 +33,9 @@ in
   users.users.${username} = {
     home = "/Users/${username}";
     shell = pkgs.zsh;
+    # Hermes Agent, from the cluster only (modules/hermes-ssh-key.nix). sshd
+    # reads it from /etc/ssh/nix_authorized_keys.d/<user>.
+    openssh.authorizedKeys.keys = [ (import ../hermes-ssh-key.nix).authorizedKey ];
   };
 
   programs.zsh.enable = true;

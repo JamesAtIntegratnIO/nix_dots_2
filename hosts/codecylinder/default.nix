@@ -93,7 +93,11 @@ in
     };
   };
 
-  users.users.root.openssh.authorizedKeys.keys = [ sshKey ];
+  # Hermes Agent, from the cluster only (modules/hermes-ssh-key.nix).
+  users.users.root.openssh.authorizedKeys.keys = [
+    sshKey
+    (import ../../modules/hermes-ssh-key.nix).authorizedKey
+  ];
   users.users.jdreier = {
     isNormalUser = true;
     extraGroups = [ "wheel" ];
