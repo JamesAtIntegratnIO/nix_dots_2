@@ -522,6 +522,22 @@ in
 
       # dockerd and its containers stay off the gates' cores (see gateCpus).
       systemd.services.docker.serviceConfig.AllowedCPUs = sharedCpus;
+
+      # Keep retrying a failed dockerd start instead of giving up. After the
+      # 2026-12-29 power cycle of gonkdroid, dockerd's managed containerd timed
+      # out loading its metadata, dockerd failed three times inside the
+      # default 3-starts-a-minute limit and systemd stopped trying, so the
+      # host's runners took jobs with no docker until it was started by hand.
+      # A 15 s wait between starts and no start limit let it recover alone.
+      systemd.services.docker.startLimitIntervalSec = 0;
+      systemd.services.docker.serviceConfig.RestartSec = "15s";
+      systemd.sockets.docker.startLimitIntervalSec = 0;
+
+      # A switch never restarts dockerd: that kills every build and test
+      # container in flight. Unit settings such as the ones above, and the
+      # cgroup CPU set, reach the running daemon through daemon-reload. Restart
+      # docker by hand when idle if a daemon setting has to change.
+      systemd.services.docker.restartIfChanged = false;
       systemd.slices.${dockerSlice} = {
         description = "Docker containers, held off the gate runners' cores";
         sliceConfig.AllowedCPUs = sharedCpus;
