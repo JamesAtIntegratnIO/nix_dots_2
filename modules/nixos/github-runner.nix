@@ -238,11 +238,13 @@ let
               #
               # The floor was 1 KB/s for 30 s until 2026-12-29. That catches a
               # dead transfer but not a crawling one: at 02:09Z that day a Pro
-              # gate's checkout spent 28.5 minutes cloning the core submodule on
-              # gonkdroid while the host still took in tens of KB/s, and the
-              # gate hit its 45-minute limit. 10 KB/s over 60 s catches that and
-              # stays far below a healthy clone from github.com (MB/s).
-              GIT_CONFIG_VALUE_0 = "10240";
+              # gate's checkout took 28.5 minutes to clone the core submodule on
+              # gonkdroid, about 103 MiB, so ~60 KB/s on average, and the gate hit
+              # its 45-minute limit. The same clone takes ~5 s from holocron and
+              # 6-14 s on these runners (several MB/s). 256 KB/s over 60 s catches
+              # the crawl; a healthy transfer that lasts a minute moves far more,
+              # and one that finishes sooner is never checked.
+              GIT_CONFIG_VALUE_0 = "262144";
               GIT_CONFIG_KEY_1 = "http.lowSpeedTime";
               GIT_CONFIG_VALUE_1 = "60";
             }
