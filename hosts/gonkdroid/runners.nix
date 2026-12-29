@@ -37,6 +37,14 @@
     dockerFilesystem = "/var/lib/docker";
   };
 
+  # A changed CPU set would make a switch restart dockerd, which kills every
+  # build and every gate's test containers in flight. Without the restart the
+  # new AllowedCPUs still reaches the running daemon: daemon-reload realizes a
+  # unit's cgroup settings. Check with `cat /sys/fs/cgroup/system.slice/
+  # docker.service/cpuset.cpus` after a switch, and restart docker by hand
+  # when idle if a daemon setting has to change.
+  systemd.services.docker.restartIfChanged = false;
+
   # Runner /tmp in RAM. The sweep in the runner module still clears what
   # finished jobs leave after two hours. nix-daemon's builds would land here
   # too and can be large, so they build under /var/tmp on the disk instead.
