@@ -8,14 +8,13 @@
 # pitdroid's cap. Docker gets the second disk to itself.
 #
 # Its CPUs are Westmere (X5650): about half an i9-9900KF's speed per core and
-# no AVX2 (x86-64-v2), so each gate gets eight vCPU (four cores and their
-# hyperthreads). It had one gate until 2026-12-28, when checks queued behind
-# the three Linux gate runners. The second gate shares vCPU 8-15 with the
-# three plain instances and dockerd: those averaged about half a runner busy
-# over the first three days (2026-12-18 to 21), and a full core gate took
-# ~26 min on eight vCPU of its own, well inside the 45-minute limit, so the
-# overlap costs the second gate some speed but not the limit. The first gate
-# keeps 0-7 to itself. runwright stays on pitdroid.
+# no AVX2 (x86-64-v2). It had one gate on eight vCPU until 2026-12-28, then a
+# second gate sharing vCPU 8-15 with the plain instances and dockerd, where the
+# core's timing test in src/worker/knowledge.test.ts missed its 4 s bound
+# twice (2026-12-29). Since then the VM has 20 vCPU, two sockets of ten (VM
+# 121, numa on), and each gate keeps eight of its own, one per socket: 0-7 and
+# 10-17. The three plain instances, dockerd and its containers share the last
+# two of each socket. runwright stays on pitdroid.
 { ... }:
 {
   integratn.githubRunners = {
@@ -31,10 +30,10 @@
     runwright = false;
     gateCpus = {
       "specmarshal-7" = "0-7";
-      "specmarshal-8" = "8-15";
+      "specmarshal-8" = "10-17";
     };
     gateCpuCount = "8";
-    sharedCpus = "8-15";
+    sharedCpus = "8-9,18-19";
     gateTmpSize = "16G";
     dockerFilesystem = "/var/lib/docker";
   };
