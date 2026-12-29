@@ -1,5 +1,5 @@
 # x86_64 GitHub Actions runner beside pitdroid: VM 121 on pve2, the Dell R710
-# at 192.168.0.11 (2x Xeon X5650, 141 GB, spinning SAS disks). VM 121 has 16
+# at 192.168.0.11 (2x Xeon X5650, 141 GB, spinning SAS disks). VM 121 has 20
 # vCPU, 80 GB and two disks: root on the 3x1TB 7.2k array, docker on the
 # 2x146GB 10k array, so image builds and checkouts do not queue on the same
 # spindles. Plain LAN (vmbr0, untagged, DHCP); pve2 has no VLAN-aware bridge.
